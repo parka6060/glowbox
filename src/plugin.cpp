@@ -2,6 +2,7 @@
 #include "compositor/compositor_lifecycle.hpp"
 #include "effects/leaf_canopy.hpp"
 #include "plugin_registration.hpp"
+#include "effects/atmosphere.hpp"
 #include "compositor/shader_preparation.hpp"
 
 OBS_DECLARE_MODULE()
@@ -18,6 +19,7 @@ MODULE_EXPORT bool obs_module_load(void) {
     glowbox::load_loading_images();
     glowbox::register_layer_source();
     glowbox::register_light_source();
+    glowbox::register_atmosphere_source();
     glowbox::register_source_controls_filter();
     glowbox::register_compositor_filter();
     glowbox::start_move_integration();

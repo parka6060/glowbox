@@ -25,7 +25,7 @@ def read_manifest_stage(root, name):
 
 def assemble(root):
     manifest = "manifest.txt"
-    names = [line.strip() for line in (root / manifest).read_text().splitlines()
+    names = [line.strip() for line in (root / manifest).read_text(encoding="utf-8").splitlines()
              if line.strip() and not line.lstrip().startswith("#")]
     if not names or len(names) != len(set(names)):
         raise ValueError("Shader manifest must contain unique stages")

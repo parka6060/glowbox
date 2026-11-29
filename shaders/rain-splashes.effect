@@ -1,0 +1,121 @@
+struct SplashVertex {
+    float4 pos : POSITION;
+    // Keep TEXCOORD0..2 contiguous so OpenGL binds every dynamic attribute slot cleanly.
+    float4 origin_age : TEXCOORD0;
+    float4 normal_vel : TEXCOORD1;
+    float4 meta : TEXCOORD2;
+};
+struct SplashPixel {
+    float4 pos : POSITION;
+    float2 local : TEXCOORD0;
+    float2 scene_uv : TEXCOORD1;
+    float4 origin_age : TEXCOORD2;
+    float4 normal_vel : TEXCOORD3;
+    float4 meta : TEXCOORD4;
+};
+SplashPixel SplashVS(SplashVertex v) {
+    float age = v.origin_age.z;
+    float strength = v.origin_age.w;
+    float reach = 3.0 + (180.0 * sqrt(particle_splash_size / 3.5) + 60.0) * (age + .004 * particle_motion_speed)
+                + particle_splash_size * 1.2;
+    bool draw_splash = strength != 0.0 && age < .3 && particle_rain_splashes > 0.0 && particle_opacity > 0.0;
+    float2 center = v.origin_age.xy + float2(0.0, 180.0 * age * age);
+    float2 local = draw_splash ? (center + v.pos.xy * reach) : float2(0.0, 0.0);
+    float4 position = mul(float4(local, 0, 1), particle_transform);
+    SplashPixel result;
+    result.pos = draw_splash ? mul(position, ViewProj) : float4(0.0, 0.0, 0.0, 1.0);
+    result.local = local;
+    result.scene_uv = position.xy / spotlight_canvas;
+    result.origin_age = v.origin_age;
+    result.normal_vel = v.normal_vel;
+    result.meta = v.meta;
+    return result;
+}
+float SplashScattering(SplashPixel v, out float rim_boost) {
+    rim_boost = 1.0;
+    float age = v.origin_age.z;
+    float strength = v.origin_age.w;
+    if (strength == 0.0 || age >= .3) return 0.0;
+    float2 normal = length(v.normal_vel.xy) > .001 ? normalize(v.normal_vel.xy) : float2(0.0, -1.0);
+    float2 tangent = float2(-normal.y, normal.x);
+    float2 toward_light = spotlight_emitter - v.scene_uv;
+    float2 light_dir = length(toward_light) > .001 ? normalize(toward_light) : float2(0.0, -1.0);
+    float facing = saturate(dot(normal, light_dir));
+    float grazing = 1.0 - abs(dot(normal, light_dir));
+    rim_boost = 1.0 + .95 * facing + .55 * grazing;
+
+    float incoming = max(0.0, -dot(v.normal_vel.zw, normal));
+    float lift = clamp(sqrt(incoming / 850.0), .5, 1.5);
+    float carry = clamp(dot(v.normal_vel.zw, tangent) * .035, -60.0, 60.0);
+    float id = v.meta.x;
+    float quiet = particle_splash_variation * (1.0 - smoothstep(.78, .96, ParticleHash(id + 3271.0)));
+    float spray = 0.0;
+    for (int fragment = 0; fragment < 3; ++fragment) {
+        float fragment_strength = fragment == 1 ? 1.0 : 1.0 - smoothstep(.35, 1.0, quiet);
+        if (fragment_strength == 0.0) continue;
+        float variation = ParticleHash(id * 3.0 + float(fragment) + 2401.0);
+        float lifetime = (.16 + .14 * variation) * lerp(1.0, .62, quiet);
+        float spread = (float(fragment) - 1.0) * .8 + (variation - .5) * .6;
+        float launch = (35.0 + 45.0 * variation) * sqrt(particle_splash_size / 3.5) * lift;
+        float2 velocity = (normal + tangent * spread) * launch + tangent * carry;
+        float2 center = v.origin_age.xy + normal * 1.5 + velocity * age + float2(0, 180.0 * age * age);
+        float radius = max(.65, particle_splash_size * (.2 + .25 * variation) * lerp(1.0, .68, quiet));
+        float2 movement = velocity + float2(0, 360.0 * age);
+        float2 axis = length(movement) > .01 ? normalize(movement) : float2(0, 1);
+        float2 offset = v.local - center;
+        float across = dot(offset, float2(-axis.y, axis.x)) / radius;
+        float along = max(abs(dot(offset, axis)) - length(movement) * .004 * particle_motion_speed, 0.0) / radius;
+        float shape = exp2(-(across * across + along * along) * 1.45);
+        float fade = 1.0 - smoothstep(lifetime * .35, lifetime, age);
+        spray += shape * fade * (.55 + .45 * variation) * fragment_strength;
+    }
+    return strength * particle_rain_splashes * spray * lerp(1.0, .3, quiet);
+}
+float3 SplashWaterSheen(float2 scene_uv) {
+    float3 sheen = float3(1.0, 1.0, 1.0);
+    if (particle_body > 0.0 && particle_rain_sheen > 0.0) {
+        float3 nearby = image.SampleLevel(linear_sampler, scene_uv + float2(0.0, -.012), 0.0).rgb;
+        sheen = lerp(float3(1.0, 1.0, 1.0), .3 + nearby * .7, particle_rain_sheen);
+    }
+    return sheen;
+}
+ParticlePixel MakeSplashParticlePixel(SplashPixel v) {
+    ParticlePixel p;
+    p.pos = v.pos;
+    p.shape = float2(0.0, 0.0);
+    p.local = v.local;
+    p.scene_uv = v.scene_uv;
+    p.metrics = float4(spotlight_plane_scale - .001, 1.0, 1.0, v.meta.x);
+    p.detail = float4(1.0, v.meta.y, 1.0, v.meta.z);
+    p.ember_info = float4(0.0, 0.0, -1.0, -1.0);
+    p.heat = v.meta.w;
+    return p;
+}
+float4 ShadeSplashCore(SplashPixel v, bool use_sheen, bool need_both, out float coverage_alpha) {
+    coverage_alpha = 0.0;
+    float rim_boost = 1.0;
+    float scattering = SplashScattering(v, rim_boost);
+    if (scattering == 0.0) return float4(0,0,0,0);
+    float fade = scattering < 0.0 ? 1.0 : 1.0 - SpotlightCoverage(v.scene_uv);
+    scattering = abs(scattering);
+    float3 sheen = (use_sheen && (need_both || particle_render_body)) ? SplashWaterSheen(v.scene_uv) : float3(1.0, 1.0, 1.0);
+    float4 result = ShadeRainSurface(MakeSplashParticlePixel(v), scattering * rim_boost,
+                                     scattering * (.75 + .25 * rim_boost), sheen, need_both, coverage_alpha);
+    coverage_alpha *= fade;
+    return result * fade;
+}
+float4 SplashPS(SplashPixel v) : TARGET {
+    float unused_coverage = 0.0;
+    float4 result = FinalizeParticleColor(ShadeSplashCore(v, true, false, unused_coverage), v.local, v.scene_uv);
+    if (EmptyParticlePixel(result)) discard;
+    return result;
+}
+float4 SplashMaskPS(SplashPixel v) : TARGET {
+    float coverage_alpha = 0.0;
+    ShadeSplashCore(v, false, true, coverage_alpha);
+    float4 result = ParticleReactiveMask(coverage_alpha);
+    if (EmptyParticlePixel(result)) discard;
+    return result;
+}
+technique RainSplashes { pass { vertex_shader = SplashVS(v); pixel_shader = SplashPS(v); } }
+technique SplashReactiveMask { pass { vertex_shader = SplashVS(v); pixel_shader = SplashMaskPS(v); } }

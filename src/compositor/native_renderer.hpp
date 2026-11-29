@@ -1,8 +1,10 @@
 #pragma once
 #include <graphics/graphics.h>
+#include <string>
 namespace glowbox {
 struct Compositor;
 struct NativeRenderer;
+std::string native_renderer_shader_source();
 bool prepare_native_renderer(Compositor *filter);
 void destroy_native_renderer(Compositor *filter);
 void release_native_targets(Compositor *filter);

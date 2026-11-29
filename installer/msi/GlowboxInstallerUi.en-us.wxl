@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<WixLocalization Culture="en-us" xmlns="http://schemas.microsoft.com/wix/2006/localization">
+  <!-- These messages are shared by the visual wizard and silent installation. -->
+  <String Id="AnotherBuildInstalled">To use this build, uninstall the other copy of Glowbox [ProductVersion] in Windows Settings.</String>
+  <String Id="NewerBuild">A newer Glowbox MSI is already installed.</String>
+  <String Id="UnfinishedSetup">Finish or recover the earlier Glowbox setup with its original installer, then try again.</String>
+  <String Id="Portable">This copy of OBS is portable. Use the Windows ZIP for your OBS version.</String>
+  <String Id="MissingObs">This MSI requires OBS Studio 32.2 or later in the standard 64-bit Program Files location. For another OBS layout, use the manual ZIP.</String>
+  <String Id="LegacyDll">Close OBS and move this older plugin file outside the OBS folders, then run setup again.&#13;&#10;&#13;&#10;[LEGACY_PLUGIN_DLL]</String>
+</WixLocalization>

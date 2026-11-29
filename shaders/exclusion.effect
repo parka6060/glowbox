@@ -1,3 +1,4 @@
+uniform bool exclusion_has_atmosphere;
 // Composite these captures in the original scene order.
 uniform float protected_value;
 uniform float spill_value;
@@ -89,10 +90,32 @@ float4 SourceScreenEmission(Vertex v) : TARGET {
     return float4(color.rgb * saturate(1 - mask.g / max(mask.a, .00001)), color.a);
 }
 technique SourceScreenEmission { pass { vertex_shader = VS(v); pixel_shader = SourceScreenEmission(v); } }
+uniform texture2d particle_screen_excluded;
+uniform bool particle_has_screen_excluded = false;
+float4 ParticleScreenEmission(Vertex v) : TARGET {
+    float4 color = image.Sample(linear_sampler, v.uv);
+    float4 mask = source_screen_mask.Sample(linear_sampler, v.uv);
+    float blocked = saturate(mask.g / max(mask.a, .00001));
+    float protected_alpha = particle_has_protection ? particle_protection.Sample(linear_sampler, v.uv).r : 0.0;
+    float3 excluded = particle_has_screen_excluded ? particle_screen_excluded.Sample(linear_sampler, v.uv).rgb : float3(0,0,0);
+    excluded *= particle_exposure * (1.0 - protected_alpha);
+    if (particle_has_material_exclusion) {
+        excluded += particle_material_exclusion.SampleLevel(linear_sampler, v.uv, 0.0).rgb;
+        return float4(max(color.rgb - excluded / max(color.a, .00001), 0.0), color.a);
+    }
+    float3 particles = particle_has_emission ? particle_field.Sample(linear_sampler, v.uv).rgb : float3(0,0,0);
+    if (particle_has_body) particles += particle_body_field.Sample(linear_sampler, v.uv).rgb;
+    particles *= particle_exposure * (1.0 - protected_alpha);
+    float3 surface = max(color.rgb * color.a - particles, 0.0);
+    // Remove each owner's radiance, since a coverage average would leave bright transparent particles contributing.
+    return float4(max(color.rgb - (surface * blocked + excluded) / max(color.a, .00001), 0.0), color.a);
+}
+technique ParticleScreenEmission { pass { vertex_shader = VS(v); pixel_shader = ParticleScreenEmission(v); } }
 float4 ExclusionEmission(Vertex v) : TARGET {
     float4 color = image.Sample(linear_sampler, v.uv);
     float4 mask = protection_mask.Sample(linear_sampler, v.uv);
-    float unprotected = saturate(1 - mask.r / max(mask.a, .00001));
+    float coverage = exclusion_has_atmosphere ? color.a : mask.a;
+    float unprotected = saturate(1 - mask.r / max(coverage, .00001));
     // Keep the same straight-RGB/coverage representation as ordinary preparation.
     // Extraction weights coverage once, before its nonlinear light operations.
     return float4(color.rgb * unprotected, color.a);
@@ -101,18 +124,19 @@ float4 ExclusionComposite(Vertex v) : TARGET {
     float4 original = exclusion_original.Sample(linear_sampler, v.uv);
     float4 mask = protection_mask.Sample(linear_sampler, v.uv);
     float3 protected_rgb = protection_color.Sample(linear_sampler, v.uv).rgb;
-    float uncovered = saturate(1 - mask.r / max(original.a, 0.00001));
-    float3 result = uncovered > 0.00001
-        ? protected_rgb + image.Sample(linear_sampler, v.uv).rgb * uncovered : original.rgb;
+    float alpha = exclusion_has_atmosphere ? max(original.a, image.Sample(linear_sampler,v.uv).a) : original.a;
+    float uncovered = saturate(1 - mask.r / max(alpha, 0.00001));
+    float3 restored = protected_rgb + image.Sample(linear_sampler, v.uv).rgb * uncovered;
+    float3 result = exclusion_has_atmosphere || uncovered > .00001 ? restored : original.rgb;
     if (mask.g > 0.00001 && spill_gain > 0) {
         float3 protected_display = saturate(protected_rgb / max(mask.r, 0.00001));
-        float3 light = max(spill_image.Sample(linear_sampler, v.uv).rgb * spill_gain, 0);
+        float3 light = max(spill_image.SampleLevel(linear_sampler, v.uv, 0.0).rgb * spill_gain, 0);
         if (max(light.r, max(light.g, light.b)) > 0.000001) {
             float3 lit_display = saturate(ToDisplay(ToLinear(protected_display) + light));
             result += max(lit_display - protected_display, 0) * mask.g;
         }
     }
-    return float4(clamp(result, 0, original.a), original.a);
+    return float4(clamp(result, 0, alpha), alpha);
 }
 technique ProtectionColor {
     pass {
@@ -155,6 +179,12 @@ technique ExclusionSubjectMask {
 // Final response is shared by ordinary, excluded and transition rendering.
 // Both stages read premultiplied display RGB and preserve coverage exactly.
 uniform bool final_has_exclusions;
+uniform bool final_has_atmosphere_alpha = false;
+uniform texture2d final_atmosphere_alpha;
+float FinalAlpha(float2 uv, float fallback) {
+    // Read coverage before the extra colour pass can round it through another half-float target.
+    return final_has_atmosphere_alpha ? final_atmosphere_alpha.SampleLevel(linear_sampler, uv, 0.0).a : fallback;
+}
 float4 FinalReactive(Vertex v) : TARGET {
     float4 color = image.Sample(linear_sampler, v.uv);
     if (color.a <= .000001)
@@ -166,14 +196,16 @@ float4 FinalReactive(Vertex v) : TARGET {
     }
     float3 linear_rgb = ToLinear(saturate(color.rgb / color.a));
     linear_rgb = BoundedReactiveWeighted(linear_rgb, v.uv, participation);
-    return float4(saturate(ToDisplay(linear_rgb)) * color.a, color.a);
+    float alpha = FinalAlpha(v.uv, color.a);
+    return float4(saturate(ToDisplay(linear_rgb)) * alpha, alpha);
 }
 float4 FinalRays(Vertex v) : TARGET {
     float4 color = image.Sample(linear_sampler, v.uv);
     if (color.a <= .000001)
         return color;
     float3 linear_rgb = ApplyLightRays(ToLinear(saturate(color.rgb / color.a)), v.uv, color.a);
-    return float4(saturate(ToDisplay(linear_rgb)) * color.a, color.a);
+    float alpha = FinalAlpha(v.uv, color.a);
+    return float4(saturate(ToDisplay(linear_rgb)) * alpha, alpha);
 }
 technique FinalReactive {
     pass {

@@ -43,8 +43,14 @@ static void *create_compositor(obs_data_t *settings, obs_source_t *source) {
 static void destroy_compositor(void *data) {
     auto *compositor = static_cast<Compositor *>(data);
     clear_mirror(compositor);
-    if (compositor->layer_settings)
-        obs_data_release(compositor->layer_settings);
+    obs_data_t *layer_settings = nullptr;
+    {
+        std::lock_guard<std::mutex> lock(compositor->settings_mutex);
+        layer_settings = compositor->layer_settings;
+        compositor->layer_settings = nullptr;
+    }
+    if (layer_settings)
+        obs_data_release(layer_settings);
     release_compositor_graphics(compositor);
     delete compositor;
 }
@@ -86,9 +92,10 @@ obs_source_t *create_transition_treatment(obs_data_t *settings, Compositor *sour
             obs_source_release(transition_source);
             return nullptr;
         }
-        transition_compositor->follow_owner = source_compositor;
+        transition_compositor->history_owner = source_compositor;
         obs_enter_graphics();
         copy_follow_brightness(source_compositor, transition_compositor);
+        copy_source_color(source_compositor, transition_compositor);
         copy_color_match_history(source_compositor, transition_compositor);
         obs_leave_graphics();
     }

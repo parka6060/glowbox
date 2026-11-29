@@ -1,10 +1,10 @@
 #include "compositor/source_participation.hpp"
 #include "compositor/compositor.hpp"
 #include "compositor/native_renderer.hpp"
+#include "effects/atmosphere.hpp"
 #include "effects/tone.hpp"
 #include "effects/rim_model.hpp"
 #include <array>
-#include "compositor/shader_preparation.hpp"
 #include <cstring>
 #include <cstdio>
 #include <memory>
@@ -13,6 +13,13 @@
 #include "renderer_shader.hpp"
 
 namespace glowbox {
+std::string native_renderer_shader_source() {
+    std::string source;
+    for (const char *part : kRendererShaderParts)
+        source += part;
+    return source;
+}
+
 struct NativeParameters {
     gs_eparam_t *field_textures[6] = {}, *field_weights[6] = {};
     gs_eparam_t *scene_texture = nullptr;
@@ -30,7 +37,6 @@ struct NativeParameters {
     gs_eparam_t *blur_step = nullptr;
     gs_eparam_t *has_subject = nullptr;
     gs_eparam_t *use_reference_texture = nullptr;
-    gs_eparam_t *reference_color = nullptr;
     gs_eparam_t *subject_exposure = nullptr;
     gs_eparam_t *background_exposure = nullptr;
     gs_eparam_t *global_exposure = nullptr;
@@ -61,6 +67,10 @@ struct NativeParameters {
     gs_eparam_t *wash_intensity = nullptr;
     gs_eparam_t *wash_opacity = nullptr;
     gs_eparam_t *wash_blend_mode = nullptr;
+    gs_eparam_t *reactive_strength = nullptr;
+    gs_eparam_t *reactive_signal = nullptr;
+    gs_eparam_t *reactive_spatial = nullptr;
+    gs_eparam_t *reactive_spatial_amount = nullptr;
 };
 
 struct NativeFieldTargets {
@@ -70,7 +80,9 @@ struct NativeFieldTargets {
 struct NativeRenderer {
     bool ready = false;
     bool runtime_failure_logged = false;
+    bool direct_finish = false;
     gs_effect_t *effect = nullptr;
+    std::shared_ptr<gs_effect_t> shader;
     gs_texrender_t *prepared = nullptr, *authored = nullptr;
     NativeFieldTargets monitor, highlight, wash;
     gs_texture_t *scene_texture = nullptr, *light_texture = nullptr;
@@ -87,6 +99,8 @@ struct NativeRenderer {
     float field_weights[6] = {};
 };
 
+// Accessed inside the OBS graphics context, the last renderer releases the shader.
+static std::weak_ptr<gs_effect_t> native_shader;
 
 static void release_field(NativeFieldTargets &field) {
     const auto release = [](auto &targets) {
@@ -122,7 +136,6 @@ void release_native_targets(Compositor *filter) {
 }
 
 static void destroy_native_resources(NativeRenderer *renderer) {
-    gs_effect_destroy(renderer->effect);
     release_native_targets(renderer);
     delete renderer;
 }
@@ -142,13 +155,16 @@ bool prepare_native_renderer(Compositor *filter) {
         new NativeRenderer, destroy_native_resources);
     auto *renderer = candidate.get();
     char *errors = nullptr;
-    const uint64_t shader_started=os_gettime_ns();
-    blog(LOG_INFO,"[Glowbox] preparing native renderer shader");
-    std::string effect_source=native_effect_source();
-    // Embedded effects belong to this renderer. A named path would retain
-    // each instance in OBS's session cache, even after the filter is removed.
-    renderer->effect = gs_effect_create(effect_source.c_str(), nullptr, &errors);
-    blog(LOG_INFO,"[Glowbox] native renderer shader prepared in %.1f ms",(os_gettime_ns()-shader_started)/1000000.0);
+    std::string effect_source = native_renderer_shader_source();
+    renderer->shader = native_shader.lock();
+    if (!renderer->shader) {
+        const uint64_t shader_started = os_gettime_ns();
+        renderer->shader = std::shared_ptr<gs_effect_t>(
+            gs_effect_create(effect_source.c_str(), nullptr, &errors), gs_effect_destroy);
+        blog(LOG_INFO, "[Glowbox] native renderer shader prepared in %.1f ms",
+             (os_gettime_ns() - shader_started) / 1000000.0);
+    }
+    renderer->effect = renderer->shader.get();
     if (errors) {
         blog(LOG_WARNING, "[Glowbox native] %s", errors);
         bfree(errors);
@@ -172,14 +188,14 @@ bool prepare_native_renderer(Compositor *filter) {
     }
     // Some OpenGL builds omit the default for an unused interface marker.
     // The embedded source remains available for the same version check.
-    if (revision == 0 && effect_source.find("uniform int gb_renderer_revision = 18;") != std::string::npos)
-        revision = 18;
-    if (revision != 18) {
+    if (revision == 0 && effect_source.find("uniform int gb_renderer_revision = 19;") != std::string::npos)
+        revision = 19;
+    if (revision != 19) {
         blog(LOG_WARNING, "[Glowbox native] unsupported shader revision %d",
              revision);
         return false;
     }
-    for (const char *technique : {"SceneLight", "LightExtract", "MonitorExtract", "HighlightExtract", "Downsample", "FieldFirstDown", "FieldReconstruct", "FieldMix", "WashSpread", "Finish"}) {
+    for (const char *technique : {"SceneLight", "SceneLeaves", "LightExtract", "MonitorExtract", "HighlightExtract", "Downsample", "FieldFirstDown", "FieldReconstruct", "FieldMix", "WashSpread", "Finish"}) {
         if (!gs_effect_get_technique(renderer->effect, technique)) {
             blog(LOG_WARNING, "[Glowbox native] missing technique: %s", technique);
             return false;
@@ -222,7 +238,6 @@ bool prepare_native_renderer(Compositor *filter) {
     require(parameters.blur_step, "gb_blur_step", GS_SHADER_PARAM_VEC2);
     require(parameters.has_subject, "gb_has_subject", GS_SHADER_PARAM_BOOL);
     require(parameters.use_reference_texture, "gb_use_reference_texture", GS_SHADER_PARAM_BOOL);
-    require(parameters.reference_color, "gb_reference_color", GS_SHADER_PARAM_VEC4);
     require(parameters.subject_exposure, "gb_subject_exposure", GS_SHADER_PARAM_FLOAT);
     require(parameters.background_exposure, "gb_background_exposure", GS_SHADER_PARAM_FLOAT);
     require(parameters.global_exposure, "gb_global_exposure", GS_SHADER_PARAM_FLOAT);
@@ -258,9 +273,14 @@ bool prepare_native_renderer(Compositor *filter) {
     require(parameters.wash_intensity, "gb_wash_intensity", GS_SHADER_PARAM_FLOAT);
     require(parameters.wash_opacity, "gb_wash_opacity", GS_SHADER_PARAM_FLOAT);
     require(parameters.wash_blend_mode, "gb_wash_blend_mode", GS_SHADER_PARAM_INT);
+    require(parameters.reactive_strength, "gb_reactive_strength", GS_SHADER_PARAM_FLOAT);
+    require(parameters.reactive_signal, "gb_reactive_signal", GS_SHADER_PARAM_TEXTURE);
+    require(parameters.reactive_spatial, "gb_reactive_spatial", GS_SHADER_PARAM_TEXTURE);
+    require(parameters.reactive_spatial_amount, "gb_reactive_spatial_amount", GS_SHADER_PARAM_FLOAT);
     if (!valid_parameters)
         return false;
     renderer->ready = true;
+    native_shader = renderer->shader;
     filter->native = candidate.release();
     filter->renderer_retry_after_ns = 0;
     blog(LOG_INFO, "[Glowbox native] renderer initialized");
@@ -272,6 +292,7 @@ void destroy_native_renderer(Compositor *filter) {
         destroy_native_resources(filter->native);
     filter->native = nullptr;
     filter->renderer_retry_after_ns = 0;
+    clear_cached_effect_params(filter);
 }
 
 static void bind_tone(Compositor *filter) {
@@ -322,7 +343,7 @@ static void bind_native(Compositor *filter, gs_texture_t *original, gs_texture_t
         texture(parameters.field_textures[i], renderer->field_textures[i]);
         gs_effect_set_float(parameters.field_weights[i], renderer->field_weights[i]);
     }
-    bind_follow_brightness(filter, renderer->effect, original);
+    bind_reactive_controls(filter, renderer->effect, original);
     texture(parameters.scene_texture, original);
     texture(parameters.input_texture, input);
     texture(parameters.source_screen_mask, filter->has_screen_overrides ? filter->subject_texture : original);
@@ -330,7 +351,8 @@ static void bind_native(Compositor *filter, gs_texture_t *original, gs_texture_t
     texture(parameters.coverage_texture,
             filter->layered ? filter->subject_texture : original);
     texture(parameters.rim_boundary_mask, filter->rim_boundary_ready
-        ? gs_texrender_get_texture(filter->rim_boundary_mask) : (filter->layered ? gs_texrender_get_texture(filter->subject_mask) : filter->subject_texture));
+        ? gs_texrender_get_texture(filter->rim_boundary_mask)
+        : (filter->layered ? filter->subject_texture : original));
     gs_effect_set_bool(parameters.rim_boundary_ready, filter->rim_boundary_ready);
     gs_effect_set_vec4(parameters.rim_boundary_uv, &filter->rim_boundary_uv);
     texture(parameters.reference_texture, reference);
@@ -343,8 +365,6 @@ static void bind_native(Compositor *filter, gs_texture_t *original, gs_texture_t
     vector2(parameters.blur_step, blur_x, blur_y);
     gs_effect_set_bool(parameters.has_subject, filter->layered);
     gs_effect_set_bool(parameters.use_reference_texture, reference != nullptr);
-    vec4 invalid_reference = {};
-    gs_effect_set_vec4(parameters.reference_color, &invalid_reference);
     gs_effect_set_float(parameters.subject_exposure,
                         filter->layered ? std::log2(filter->subject_exposure_gain) : 0.f);
     gs_effect_set_float(parameters.background_exposure,
@@ -366,14 +386,13 @@ static void bind_native(Compositor *filter, gs_texture_t *original, gs_texture_t
     if (filter->rim_follow_light == 2)
         for (int i=0;i<3;++i) rim_color.ptr[i] += ((filter->lighting.light_type>.5f ? filter->lighting.spotlight_light_color.ptr[i] : filter->lighting.spotlight_color.ptr[i])-rim_color.ptr[i])*filter->lighting.spotlight_amount;
     color3(parameters.rim_color, rim_color);
-    gs_effect_set_float(gs_effect_get_param_by_name(renderer->effect, "gb_reactive_strength"),
+    gs_effect_set_float(parameters.reactive_strength,
                         filter->reactive_ready ? filter->reactive_strength : 0);
-    gs_effect_set_texture(gs_effect_get_param_by_name(renderer->effect, "gb_reactive_signal"),
+    gs_effect_set_texture(parameters.reactive_signal,
         filter->reactive_ready ? gs_texrender_get_texture(filter->reactive_history[filter->reactive_index]) : original);
-
-    gs_effect_set_texture(gs_effect_get_param_by_name(renderer->effect,"gb_reactive_spatial"),
+    gs_effect_set_texture(parameters.reactive_spatial,
         filter->reactive_spatial_ready?gs_texrender_get_texture(filter->reactive_spatial[filter->reactive_index]):original);
-    gs_effect_set_float(gs_effect_get_param_by_name(renderer->effect,"gb_reactive_spatial_amount"),
+    gs_effect_set_float(parameters.reactive_spatial_amount,
         filter->reactive_spatial_ready?filter->reactive_geometry.amount:0);
     gs_effect_set_float(parameters.rim_size, filter->rim_size);
     gs_effect_set_float(parameters.rim_brightness, filter->rim_brightness);
@@ -464,19 +483,58 @@ bool render_native_pipeline(Compositor *filter, gs_texture_t *original) {
         renderer->field_textures[i] = original;
         renderer->field_weights[i] = 0;
     }
-    if (!native_pass(filter, renderer->prepared, original, original,
-                     filter->width, filter->height, "LightExtract"))
-        return false;
-    auto *surface=gs_texrender_get_texture(renderer->prepared);
-    const bool authored=filter->lighting.spotlight_amount>0 || filter->shadow_amount>0 ||
-        (filter->lighting.lightwash_size>0 && filter->lighting.lightwash_intensity>0 && filter->lighting.lightwash_opacity>0);
-    if(authored) {
-        if(!native_pass(filter,renderer->authored,original,surface,
-                        filter->width,filter->height,"SceneLight"))return false;
-        surface=gs_texrender_get_texture(renderer->authored);
-    } else {gs_texrender_destroy(renderer->authored);renderer->authored=nullptr;}
+    const bool authored = filter->lighting.spotlight_amount > 0 || filter->shadow_amount > 0 ||
+        (filter->lighting.lightwash_size > 0 && filter->lighting.lightwash_intensity > 0 && filter->lighting.lightwash_opacity > 0);
+    const bool screen_active = filter->screen_mode != 0 && filter->screen_opacity > 0;
+    const bool reactive_pass_needed = !filter->bounded_reactive && filter->reactive_lighting_active && filter->reactive_ready;
+    const bool atmosphere_possible = atmosphere_has_placements(filter);
+    const bool rays_active = filter->rays_ready && filter->lighting.rays_amount > 0;
+    if (!authored && !reactive_pass_needed && !atmosphere_possible && !filter->has_exclusions && !screen_active && !rays_active) {
+        renderer->direct_finish = true;
+        gs_texrender_destroy(renderer->prepared);
+        renderer->prepared = nullptr;
+        gs_texrender_destroy(renderer->authored);
+        renderer->authored = nullptr;
+        release_field(renderer->monitor);
+        release_field(renderer->highlight);
+        release_field(renderer->wash);
+        renderer->scene_texture = original;
+        renderer->runtime_failure_logged = false;
+        return true;
+    }
+    renderer->direct_finish = false;
+    const bool reactive_in_extract =
+        (!filter->bounded_reactive && filter->reactive_ready &&
+         (filter->reactive_strength > 0 || (filter->follow_ready && filter->follow_amount > 0))) ||
+        (filter->source_color_ready && (filter->rim_source_color > 0 || filter->shadow_source_color > 0));
+    const bool fuse_authored = authored && !reactive_in_extract && !filter->has_screen_overrides;
+    gs_texture_t *surface = nullptr;
+    if (fuse_authored) {
+        if (!native_pass(filter, renderer->prepared, original, original, filter->width, filter->height,
+                         filter->lighting.light_pattern > .5f ? "LightExtractSceneLeaves" : "LightExtractSceneLight"))
+            return false;
+        gs_texrender_destroy(renderer->authored);
+        renderer->authored = nullptr;
+        surface = gs_texrender_get_texture(renderer->prepared);
+    } else {
+        if (!native_pass(filter, renderer->prepared, original, original,
+                         filter->width, filter->height, "LightExtract"))
+            return false;
+        surface = gs_texrender_get_texture(renderer->prepared);
+        if (authored) {
+            if (!native_pass(filter, renderer->authored, original, surface,
+                             filter->width, filter->height,
+                             filter->lighting.light_pattern > .5f ? "SceneLeaves" : "SceneLight"))
+                return false;
+            surface = gs_texrender_get_texture(renderer->authored);
+        } else {
+            gs_texrender_destroy(renderer->authored);
+            renderer->authored = nullptr;
+        }
+    }
     auto *prepared = apply_reactive_light(filter, surface);
     if (!prepared) return false;
+    prepared = apply_atmosphere(filter, prepared);
     renderer->scene_texture = prepared;
     auto *emission = exclusion_emission_input(filter, prepared);
     if (!emission)
@@ -487,11 +545,10 @@ bool render_native_pipeline(Compositor *filter, gs_texture_t *original) {
     const auto field = [&](NativeFieldTargets &targets, float descriptor, bool highlight,
                            gs_texture_t *&output) {
         const float radius = std::clamp(descriptor, 1.f, 7.f);
-        const uint32_t height = std::max(1u, std::min(filter->height,
-                                      (highlight ? 1080u : 540u)));
+        const uint32_t height = std::max(1u, std::min(filter->height, (highlight ? 1080u : 540u)));
         const uint32_t width = std::max(1u, (uint32_t)((uint64_t)filter->width * height / filter->height));
         const int levels = std::clamp((int)(std::log2((float)height) + radius - 7.f),
-                                     2, std::min(7, (int)std::ceil(radius) + 1));
+                                      2, std::min(7, (int)std::ceil(radius) + 1));
         if (!native_pass(filter, targets.downsampled[0], original, screen_emission, width, height,
                          highlight ? "HighlightExtract" : "MonitorExtract"))
             return false;
@@ -508,21 +565,31 @@ bool render_native_pipeline(Compositor *filter, gs_texture_t *original) {
                              "FieldReconstruct", spread / w, spread / h))
                 return false;
         }
+        for (int i = levels; i < 7; ++i) {
+            gs_texrender_destroy(targets.downsampled[i]);
+            targets.downsampled[i] = nullptr;
+        }
+        for (int i = levels - 1; i < 6; ++i) {
+            gs_texrender_destroy(targets.reconstructed[i]);
+            targets.reconstructed[i] = nullptr;
+        }
+        const float norm = std::max(std::min(radius, float(levels - 1)), 1.f);
         for (int level = 0; level < 6; ++level) {
             const bool present = level < levels - 1;
             renderer->field_textures[level] = present ? gs_texrender_get_texture(targets.reconstructed[level]) : prepared;
-            renderer->field_weights[level] = present ? std::clamp(radius - level, 0.f, 1.f) / radius : 0.f;
+            renderer->field_weights[level] = present ? std::clamp(radius - level, 0.f, 1.f) / norm : 0.f;
         }
 
-        if (!native_pass(filter, targets.combined[0], original, prepared, width, height, "FieldMix"))
+        const uint32_t mix_w = std::max(1u, width / 2), mix_h = std::max(1u, height / 2);
+        if (!native_pass(filter, targets.combined[0], original, prepared, mix_w, mix_h, "FieldMix"))
             return false;
         output = gs_texrender_get_texture(targets.combined[0]);
         return true;
     };
-    const bool screen_active = filter->screen_mode != 0 && filter->screen_opacity > 0;
-    if (!screen_active) release_field(renderer->monitor);
+    const bool monitor_active = screen_active && (filter->screen_mode != 2 || filter->screen_intensity > 0);
+    if (!monitor_active) release_field(renderer->monitor);
     if (!screen_active || filter->screen_mode!=3) release_field(renderer->highlight);
-    if (screen_active) {
+    if (monitor_active) {
         if (!field(renderer->monitor, filter->screen_mode == 2 ? filter->radius + 1.f : 3.f,
                    false, renderer->light_texture))
             return false;
@@ -549,6 +616,8 @@ bool render_native_pipeline(Compositor *filter, gs_texture_t *original) {
 gs_texture_t *native_spill_texture(Compositor *filter) {
     if (!filter->native || filter->screen_mode == 0 || filter->screen_opacity <= 0)
         return nullptr;
+    if (filter->screen_mode == 2 && filter->screen_intensity <= 0)
+        return nullptr;
     return filter->screen_mode == 3 ? filter->native->highlight_texture : filter->native->light_texture;
 }
 
@@ -556,7 +625,10 @@ void draw_native_output(Compositor *filter, gs_texture_t *original_texture) {
     auto *original = original_texture;
     bind_native(filter, original, filter->native->scene_texture);
     bind_tone(filter);
-    while (gs_effect_loop(filter->native->effect, "Finish"))
+    if (auto *dust = atmosphere_output(filter))
+        gs_effect_set_texture(filter->native->parameters.scene_texture, dust);
+    const char *technique = filter->native->direct_finish ? "DirectFinish" : "Finish";
+    while (gs_effect_loop(filter->native->effect, technique))
         gs_draw_sprite(original, 0, filter->width, filter->height);
 }
 }

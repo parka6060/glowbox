@@ -1,0 +1,9 @@
+uniform bool atmosphere_has_participation = false;
+uniform texture2d atmosphere_participation;
+sampler_state atmosphere_participation_sampler { Filter = Linear; AddressU = Clamp; AddressV = Clamp; };
+float AtmosphereReceive(float receiving, float2 uv, float alpha, bool rays) {
+    if (!atmosphere_has_participation) return receiving;
+    float4 particles = atmosphere_participation.SampleLevel(atmosphere_participation_sampler, uv, 0.0);
+    float contribution = rays ? particles.g : particles.r;
+    return saturate((receiving * max(alpha - particles.a, 0.0) + contribution) / max(alpha, .00001));
+}

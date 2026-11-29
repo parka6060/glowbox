@@ -1,0 +1,28 @@
+float4 SourceColorAnalysis(Vertex v) : TARGET {
+    if (v.uv.x < .5)
+        return follow_has_history ? follow_previous.SampleLevel(linear_sampler, float2(.5,.5), 0.0) : float4(0,0,0,0);
+    float4 bright = reactive_signal.SampleLevel(linear_sampler, float2(.75,.5), 0.0);
+    float3 color = bright.rgb;
+    if (!bounded_analysis) {
+        float4 ambient = reactive_signal.SampleLevel(linear_sampler, float2(.25,.5), 0.0);
+        color = ReactiveLightFrom(ambient, bright).rgb;
+    }
+    color /= max(max(color.r, max(color.g, color.b)), .00001);
+    // Use the existing hue, but don't turn black frames or isolated noise into a bright rim.
+    float coverage = 0.0;
+    if (reactive_valid) {
+        for (int y=0; y<8; ++y) for (int x=0; x<12; ++x) {
+            float4 pixel = image.SampleLevel(linear_sampler, float2((x+.5)/12, (y+.5)/8), 0.0);
+            float peak = max(pixel.r, max(pixel.g, pixel.b)) / max(pixel.a, .00001);
+            coverage += pixel.a * smoothstep(.01, .06, peak);
+        }
+    }
+    float confidence = smoothstep(.02, .10, coverage/96.0);
+    if (reactive_has_history) {
+        float previous = reactive_previous.SampleLevel(linear_sampler, float2(.75,.5), 0.0).a;
+        confidence = lerp(previous, confidence, ReactiveResponse(.10));
+    }
+    return float4(color*confidence, confidence);
+}
+
+technique SourceColorAnalysis { pass { vertex_shader = VS(v); pixel_shader = SourceColorAnalysis(v); } }

@@ -78,7 +78,15 @@ bool subject_bounds(obs_scene_t *,obs_sceneitem_t *item,void *data) {
 }
 }
 vec2 subject_centre(const Compositor *f, obs_scene_t *scene, obs_data_t *roles) {
-    SubjectBounds bounds{roles ? roles : f->layer_settings};
+    obs_data_t *owned_roles = roles ? nullptr : retain_layer_settings(f);
+    struct RoleGuard {
+        obs_data_t *data;
+        ~RoleGuard() {
+            if (data)
+                obs_data_release(data);
+        }
+    } guard{owned_roles};
+    SubjectBounds bounds{roles ? roles : owned_roles};
     if (scene) obs_scene_enum_items(scene,subject_bounds,&bounds);
     return std::isfinite(bounds.left) ? vec2{(bounds.left+bounds.right)*.5f,(bounds.top+bounds.bottom)*.5f} :
         vec2{f->width*.5f,f->height*.5f};
@@ -86,15 +94,25 @@ vec2 subject_centre(const Compositor *f, obs_scene_t *scene, obs_data_t *roles) 
 RimLightGeometry rim_light_geometry(const Compositor *f,obs_scene_t *scene,obs_data_t *roles) {
     RimLightGeometry result;
     if(!scene || !f->rim_follow_source || (f->rim_type!=0 && f->rim_type!=2))return result;
-    LightSearch search{&f->reactive_source_id};search.roles=roles?roles:f->layer_settings;matrix4_identity(&search.transform);
+    obs_data_t *owned_roles = roles ? nullptr : retain_layer_settings(f);
+    struct RoleGuard {
+        obs_data_t *data;
+        ~RoleGuard() {
+            if (data)
+                obs_data_release(data);
+        }
+    } guard{owned_roles};
+    const std::string reactive_id = snapshot_reactive_source_id(f);
+    obs_data_t *active_roles = roles ? roles : owned_roles;
+    LightSearch search{&reactive_id};search.roles=active_roles;matrix4_identity(&search.transform);
     if (f->rim_follow_light == 2) {
         search.matches = 1;
         const float width=(float)obs_source_get_width(obs_scene_get_source(scene));
         const float height=(float)obs_source_get_height(obs_scene_get_source(scene));
         const auto emitter=spotlight_emitter_position(f,width/std::max(height,1.f));
         search.centre = {emitter.x*width,emitter.y*height};
-    } else if (!f->reactive_source_id.empty()) obs_scene_enum_items(scene,find_light_item,&search);
-    SubjectBounds bounds{roles?roles:f->layer_settings};obs_scene_enum_items(scene,subject_bounds,&bounds);
+    } else if (!reactive_id.empty()) obs_scene_enum_items(scene,find_light_item,&search);
+    SubjectBounds bounds{active_roles};obs_scene_enum_items(scene,subject_bounds,&bounds);
     // Multiple visible placements have no unique source position. Preserve manual control.
     if(search.matches!=1 || !std::isfinite(bounds.left) || !std::isfinite(bounds.right) ||
        !std::isfinite(bounds.top) || !std::isfinite(bounds.bottom))return result;
@@ -104,19 +122,29 @@ RimLightGeometry rim_light_geometry(const Compositor *f,obs_scene_t *scene,obs_d
 }
 ReactiveGeometry reactive_geometry(const Compositor *f,obs_scene_t *scene,obs_data_t *roles,bool reference_view) {
     ReactiveGeometry result;
-    if(!scene || f->reactive_source_id.empty())return result;
+    const std::string reactive_id = snapshot_reactive_source_id(f);
+    if(!scene || reactive_id.empty())return result;
     const float h=(float)obs_source_get_height(obs_scene_get_source(scene));
     const float w=(float)obs_source_get_width(obs_scene_get_source(scene));
     if(w<=0 || h<=0)return result;
-    LightSearch search{&f->reactive_source_id};search.roles=roles?roles:f->layer_settings;matrix4_identity(&search.transform);
+    obs_data_t *owned_roles = roles ? nullptr : retain_layer_settings(f);
+    struct RoleGuard {
+        obs_data_t *data;
+        ~RoleGuard() {
+            if (data)
+                obs_data_release(data);
+        }
+    } guard{owned_roles};
+    obs_data_t *active_roles = roles ? roles : owned_roles;
+    LightSearch search{&reactive_id};search.roles=active_roles;matrix4_identity(&search.transform);
     obs_scene_enum_items(scene,find_light_item,&search);
     if(search.matches!=1)return result; // No unique placement: retain global lighting.
     result=search.placement;
     const float emitter=std::max(std::hypot(result.axis_x.x,result.axis_x.y),
                                  std::hypot(result.axis_y.x,result.axis_y.y));
     if(emitter<1 || result.crop.z<=0 || result.crop.w<=0)return result;
-    auto *light=acquire_source_reference(f->reactive_source_id.c_str());
-    SubjectBounds receiver{roles?roles:f->layer_settings};receiver.exclude=light;
+    auto *light=acquire_source_reference(reactive_id.c_str());
+    SubjectBounds receiver{active_roles};receiver.exclude=light;
     obs_scene_enum_items(scene,subject_bounds,&receiver);
     if(light)obs_source_release(light);
     const float receiver_size=std::isfinite(receiver.top)?

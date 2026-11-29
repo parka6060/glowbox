@@ -1,0 +1,14 @@
+<Include xmlns="http://schemas.microsoft.com/wix/2006/wi">
+  <?define OtherBuild = "(NOT Installed AND OTHER_SAME_VERSION)" ?>
+  <?define Portable = "(NOT Installed AND PORTABLE_OBS)" ?>
+  <?define MissingObs = "(NOT Installed AND NOT (SUPPORTED_OBS_EXE AND SUPPORTED_OBS_DLL))" ?>
+  <?define LegacyDll = "(NOT Installed AND LEGACY_PLUGIN_DLL)" ?>
+  <?define ExeRecovery = "(NOT Installed AND EXE_RECOVERY)" ?>
+
+  <!-- Show the first applicable message, even when several checks fail together. -->
+  <?define VersionOK = "(NOT Installed AND NOT OTHER_SAME_VERSION AND NOT WIX_DOWNGRADE_DETECTED)" ?>
+  <?define RecoveryOK = "$(var.VersionOK) AND NOT EXE_RECOVERY" ?>
+  <?define LayoutOK = "$(var.RecoveryOK) AND NOT PORTABLE_OBS" ?>
+  <?define ObsOK = "$(var.LayoutOK) AND SUPPORTED_OBS_EXE AND SUPPORTED_OBS_DLL" ?>
+  <?define Blocked = "WIX_DOWNGRADE_DETECTED OR (NOT Installed AND (OTHER_SAME_VERSION OR EXE_RECOVERY OR PORTABLE_OBS OR LEGACY_PLUGIN_DLL OR NOT SUPPORTED_OBS_EXE OR NOT SUPPORTED_OBS_DLL))" ?>
+</Include>

@@ -1,5 +1,6 @@
 #include "plugin_registration.hpp"
 #include "compositor/compositor.hpp"
+#include "effects/atmosphere.hpp"
 
 namespace glowbox {
 static thread_local obs_source_t *layer_seed = nullptr;
@@ -23,6 +24,7 @@ static void layer_destroy(void *data) {
     obs_enter_graphics();
     gs_texrender_destroy(v->capture);
     obs_leave_graphics();
+    obs_source_release(v->coverage_input);
     obs_source_release(v->transition);
     obs_source_release(v->original);
     delete v;
@@ -30,6 +32,7 @@ static void layer_destroy(void *data) {
 static obs_source_t *layer_input(LayerView *view) {
     if (view->capture_input)
         return view->capture_input;
+    if (view->coverage_input) return view->coverage_input;
     return view->transition ? view->transition : view->original;
 }
 static uint32_t layer_width(void *data) {
@@ -68,7 +71,10 @@ static void layer_render(void *data, gs_effect_t *) {
         placement.t.y += offset.y;
         gs_matrix_set(&placement);
     }
-    if ((!v->mask && v->capture_mode == LayerCaptureMode::None && v->exposure_gain == 1 && v->color_match_amount == 0 && !has_color_adjustment(v->treatment) && v->treatment.reactive == 0) || !v->effect) {
+    collect_atmosphere_layer(v);
+    const vec2 coverage_weights = v->capture_mode == LayerCaptureMode::AtmosphereCoverage
+        ? atmosphere_coverage_weights(v) : vec2{};
+    if ((!v->mask && v->capture_mode == LayerCaptureMode::None && v->color_match_amount == 0 && !has_color_adjustment(v->treatment) && v->treatment.reactive == 0) || !v->effect) {
         render_layer_input(v);
         v->rendering = false;
         return;
@@ -79,6 +85,12 @@ static void layer_render(void *data, gs_effect_t *) {
     uint32_t w = source_width, h = source_height;
     matrix4 incoming;
     gs_matrix_get(&incoming);
+    if (v->mask && v->owner && v->owner->scene_capture_callback && v->owner->rim_boundary_mask &&
+        !v->viewport_capture &&
+        gs_get_render_target() == gs_texrender_get_texture(v->owner->rim_boundary_mask)) {
+        v->rim_replay_matrix = incoming;
+        v->rim_replay_matrix_valid = true;
+    }
     if (v->viewport_capture) {
         gs_rect viewport{};
         gs_get_viewport(&viewport);
@@ -135,50 +147,62 @@ static void layer_render(void *data, gs_effect_t *) {
     gs_blend_state_pop();
     gs_enable_framebuffer_srgb(srgb);
     if (ok) {
+        auto *group_coverage = v->capture_mode == LayerCaptureMode::AtmosphereCoverage ? atmosphere_group_coverage(v) : nullptr;
         auto *tex = gs_texrender_get_texture(v->capture);
-        gs_effect_set_texture(gs_effect_get_param_by_name(v->effect, "image"), tex);
-        gs_effect_set_texture(gs_effect_get_param_by_name(v->effect, "auto_image"),
+        const auto *p = cached_effect_params(v->owner, v->effect);
+        const auto param = [&](const char *name, gs_eparam_t *cached) {
+            return p ? cached : gs_effect_get_param_by_name(v->effect, name);
+        };
+        gs_effect_set_texture(param("image", p ? p->image : nullptr), tex);
+        gs_effect_set_texture(param("auto_image", p ? p->auto_image : nullptr),
                               v->color_sample_texture ? v->color_sample_texture : tex);
-        gs_effect_set_float(gs_effect_get_param_by_name(v->effect, "layer_gain"), v->exposure_gain);
-        gs_effect_set_float(gs_effect_get_param_by_name(v->effect, "auto_blend"), v->color_match_amount);
-        gs_effect_set_float(gs_effect_get_param_by_name(v->effect, "source_exposure"), v->treatment.exposure);
-        gs_effect_set_float(gs_effect_get_param_by_name(v->effect, "source_saturation"), v->treatment.saturation);
-        gs_effect_set_vec4(gs_effect_get_param_by_name(v->effect, "source_tint"), &v->treatment.tint);
+        gs_effect_set_float(param("auto_blend", p ? p->auto_blend : nullptr), v->color_match_amount);
+        gs_effect_set_float(param("source_exposure", p ? p->source_exposure : nullptr), v->treatment.exposure);
+        gs_effect_set_float(param("source_saturation", p ? p->source_saturation : nullptr), v->treatment.saturation);
+        gs_effect_set_vec4(param("source_tint", p ? p->source_tint : nullptr), &v->treatment.tint);
+        const std::string reactive_id = v->owner ? snapshot_reactive_source_id(v->owner) : std::string();
         const bool emitter = v->owner &&
-            source_matches_reference(v->original, v->owner->reactive_source_id.c_str());
-        gs_effect_set_float(gs_effect_get_param_by_name(v->effect, "source_reactive_amount"), emitter ? 0 : v->treatment.reactive);
+            source_matches_reference(v->original, reactive_id.c_str());
+        gs_effect_set_float(param("source_reactive_amount", p ? p->source_reactive_amount : nullptr), emitter ? 0 : v->treatment.reactive);
         vec2 canvas = {v->owner ? (float)v->owner->width : (float)w, v->owner ? (float)v->owner->height : (float)h};
-        gs_effect_set_vec2(gs_effect_get_param_by_name(v->effect, "source_canvas"), &canvas);
+        gs_effect_set_vec2(param("source_canvas", p ? p->source_canvas : nullptr), &canvas);
         if (custom && v->owner) bind_source_reactive(v->owner, tex);
         // The shader works in encoded SDR, native scene blending owns sRGB state.
         gs_enable_framebuffer_srgb(false);
-        gs_effect_set_float(gs_effect_get_param_by_name(v->effect, "mask_value"), v->is_treated_subject ? 1.f : 0.f);
+        gs_effect_set_float(param("mask_value", p ? p->mask_value : nullptr), v->is_treated_subject ? 1.f : 0.f);
         vec2 screen_weights = {1 - v->treatment.produce_effects, 1 - v->treatment.receive_effects};
-        gs_effect_set_vec2(gs_effect_get_param_by_name(v->effect, "source_screen_weights"), &screen_weights);
+        gs_effect_set_vec2(param("source_screen_weights", p ? p->source_screen_weights : nullptr), &screen_weights);
+        if (v->capture_mode == LayerCaptureMode::AtmosphereCoverage) {
+            gs_effect_set_vec2(param("atmosphere_coverage_weights", p ? p->atmosphere_coverage_weights : nullptr), &coverage_weights);
+            gs_effect_set_bool(param("atmosphere_has_group", p ? p->atmosphere_has_group : nullptr), group_coverage != nullptr);
+            gs_effect_set_texture(param("atmosphere_group", p ? p->atmosphere_group : nullptr), group_coverage ? group_coverage : tex);
+        }
         if (v->capture_mode == LayerCaptureMode::LightingCoverage) {
             const float unprotected=v->protection == SourceProtection::None ? 1.f : 0.f;
-            vec3 weights={(1-v->treatment.receive_spotlight)*unprotected,unprotected,
-                v->is_treated_subject ? 0.f : v->treatment.receive_rays*unprotected};
-            gs_effect_set_vec3(gs_effect_get_param_by_name(v->effect,"source_spotlight_weights"),&weights);
+            vec3 weights;
+            vec3_set(&weights, (1 - v->treatment.receive_spotlight) * unprotected, unprotected,
+                     v->is_treated_subject ? 0.f : v->treatment.receive_rays * unprotected);
+            gs_effect_set_vec3(param("source_spotlight_weights", p ? p->source_spotlight_weights : nullptr), &weights);
         }
         if (v->capture_mode != LayerCaptureMode::None) {
             float receiving = v->treatment.reactive_override >= 0 ? (emitter ? 0.f : v->treatment.reactive_override)
                 : (v->is_treated_subject || (v->owner && v->owner->reactive_background)) ? 1.f : 0.f;
             if (v->protection != SourceProtection::None) receiving = 0;
-            gs_effect_set_float(gs_effect_get_param_by_name(v->effect, "source_receive_amount"), receiving);
-            gs_effect_set_float(gs_effect_get_param_by_name(v->effect, "protected_value"),
+            gs_effect_set_float(param("source_receive_amount", p ? p->source_receive_amount : nullptr), receiving);
+            gs_effect_set_float(param("protected_value", p ? p->protected_value : nullptr),
                                 v->protection != SourceProtection::None ? 1.f : 0.f);
-            gs_effect_set_float(gs_effect_get_param_by_name(v->effect, "spill_value"),
+            gs_effect_set_float(param("spill_value", p ? p->spill_value : nullptr),
                                 std::max(v->treatment.receive, 0.f));
         }
         if (v->viewport_capture) {
             vec2 size = {float(source_width) / w, float(source_height) / h};
-            gs_effect_set_vec2(gs_effect_get_param_by_name(v->effect, "layer_source_scale"), &size);
+            gs_effect_set_vec2(param("layer_source_scale", p ? p->layer_source_scale : nullptr), &size);
             // Replay bypasses ViewProj, so it applies OBS's Y flip for OpenGL texture targets here.
             const float y_sign = gs_get_device_type() == GS_DEVICE_OPENGL && gs_get_render_target() ? -1.f : 1.f;
-            gs_effect_set_float(gs_effect_get_param_by_name(v->effect, "layer_viewport_y_sign"), y_sign);
+            gs_effect_set_float(param("layer_viewport_y_sign", p ? p->layer_viewport_y_sign : nullptr), y_sign);
         }
-        const char *technique = v->capture_mode == LayerCaptureMode::ProtectedColor
+        const char *technique = v->capture_mode == LayerCaptureMode::AtmosphereCoverage ? "AtmosphereCoverage"
+                                : v->capture_mode == LayerCaptureMode::ProtectedColor
                                     ? (custom ? "ProtectionCustomColor" : "ProtectionColor")
                                 : v->capture_mode == LayerCaptureMode::ProtectionCoverage ? "ProtectionMask"
                                 : v->capture_mode == LayerCaptureMode::LightingCoverage
@@ -216,6 +240,7 @@ obs_source_t *create_layer_source(obs_source_t *source, gs_effect_t *effect, Lay
     auto *wrapper = obs_source_create_private("glowbox_internal_layer", "Glowbox layer", nullptr);
     *view = layer_created;
     layer_seed = nullptr;
+    layer_effect_seed = nullptr;
     return wrapper;
 }
 void register_layer_source() {

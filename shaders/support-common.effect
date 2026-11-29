@@ -4,7 +4,6 @@ uniform texture2d auto_image;
 uniform float auto_blend;
 uniform bool source_screen_enabled;
 uniform texture2d source_screen_mask;
-uniform texture2d follow_signal;
 uniform float follow_amount;
 uniform bool follow_background;
 
@@ -50,7 +49,7 @@ float3 ToDisplay(float3 color) {
 float FollowBrightnessGain(bool subject) {
     if (bounded_pipeline || follow_amount <= 0 || (!subject && !follow_background))
         return 1.0;
-    return exp2(follow_signal.SampleLevel(linear_sampler, float2(.5,.5), 0).r * follow_amount);
+    return exp2(reactive_controls.SampleLevel(linear_sampler, float2(.25,.5), 0).r * follow_amount);
 }
 uniform texture2d average_previous;
 uniform float average_response;

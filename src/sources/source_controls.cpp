@@ -67,161 +67,108 @@ static void source_controls_defaults(obs_data_t *settings) {
     obs_data_set_default_bool(settings, "receive_light_enabled", false);
     obs_data_set_default_double(settings, "receive_light", 1);
 }
-static bool receive_light_changed(obs_properties_t *properties, obs_property_t *, obs_data_t *settings) {
-    auto *amount = obs_properties_get(properties, "receive_light");
-    const bool visible = obs_data_get_bool(settings, "receive_light_enabled");
-    if (obs_property_visible(amount) == visible)
-        return false;
-    obs_property_set_visible(amount, visible);
-    return true;
-}
 static bool treatment_changed(obs_properties_t *properties, obs_property_t *, obs_data_t *settings) {
-    const bool selected_effects = obs_data_get_int(settings, "source_treatment") == 1;
-    const bool follow = obs_data_get_int(settings, "source_treatment") == 2;
-    obs_property_set_visible(obs_properties_get(properties, "screen_effects"), follow);
-    obs_property_set_visible(obs_properties_get(properties, "lighting"), follow);
-    obs_property_set_visible(obs_properties_get(properties, "receive_spotlight"), follow);
-    obs_property_set_visible(obs_properties_get(properties, "receive_rays"), follow);
-    obs_property_set_visible(obs_properties_get(properties, "adjust_match"), follow);
-    obs_property_set_visible(obs_properties_get(properties, "source_match"),
-                             selected_effects || (follow && obs_data_get_bool(settings, "adjust_match")));
-    obs_property_set_visible(obs_properties_get(properties, "adjust_color"), follow);
-    obs_property_set_visible(obs_properties_get(properties, "adjust_reactive"), follow);
-    obs_property_set_visible(obs_properties_get(properties, "receive_light_enabled"), !selected_effects && !follow);
-    obs_property_set_visible(obs_properties_get(properties, "source_correction"), selected_effects);
-    obs_property_set_visible(obs_properties_get(properties, "source_reactive_enabled"), selected_effects);
-    const bool correction = (selected_effects && obs_data_get_bool(settings, "source_correction")) ||
+    const int treatment = int(obs_data_get_int(settings, "source_treatment"));
+    const bool selected = treatment == 1;
+    const bool follow = treatment == 2;
+    const bool excluded = !selected && !follow;
+    const auto show = [&](const char *key, bool visible) {
+        if (auto *prop = obs_properties_get(properties, key)) {
+            obs_property_set_visible(prop, visible);
+            obs_property_set_enabled(prop, visible);
+        }
+    };
+    show("screen_effects", follow);
+    show("produce_effects", follow);
+    show("receive_effects", follow);
+    show("color_adjustment", !excluded);
+    show("matching", !excluded);
+    show("lighting", !excluded);
+    show("receive_spotlight", follow);
+    show("receive_rays", follow);
+    show("adjust_match", follow);
+    show("adjust_color", follow);
+    show("source_correction", selected);
+    show("adjust_reactive", follow);
+    show("source_reactive_enabled", selected);
+    show("source_match", selected || (follow && obs_data_get_bool(settings, "adjust_match")));
+    const bool correction = (selected && obs_data_get_bool(settings, "source_correction")) ||
                             (follow && obs_data_get_bool(settings, "adjust_color"));
-    for (auto *key : {"source_exposure", "source_saturation_adjust", "source_tint"})
-        obs_property_set_visible(obs_properties_get(properties, key), correction);
-    obs_property_set_visible(obs_properties_get(properties, "source_reactive"),
-                             (selected_effects && obs_data_get_bool(settings, "source_reactive_enabled")) ||
-                                 (follow && obs_data_get_bool(settings, "adjust_reactive")));
+    for (const char *key : {"source_exposure", "source_saturation_adjust", "source_tint"})
+        show(key, correction);
+    show("source_reactive", (selected && obs_data_get_bool(settings, "source_reactive_enabled")) ||
+                                (follow && obs_data_get_bool(settings, "adjust_reactive")));
+    show("receive_light_enabled", excluded);
+    show("receive_light", excluded && obs_data_get_bool(settings, "receive_light_enabled"));
     return true;
 }
 static obs_properties_t *source_controls_properties(void *data) {
     auto *properties = obs_properties_create();
-    obs_properties_add_text(properties, "scope",
-                            "Changes affect every scene using this source. Disable this filter to follow the "
-                            "scene without source adjustments.",
-                            OBS_TEXT_INFO);
-    auto *treatment = obs_properties_add_list(properties, "source_treatment", "Scene Effects",
+    auto *treatment = obs_properties_add_list(properties, "source_treatment", "Mode",
                                               OBS_COMBO_TYPE_LIST, OBS_COMBO_FORMAT_INT);
-    obs_property_list_add_int(treatment, "Exclude scene effects", 0);
-    obs_property_list_add_int(treatment, "Selected effects only", 1);
-    obs_property_list_add_int(treatment, "Follow scene with adjustments", 2);
+    obs_property_list_add_int(treatment, "Exclude from Glowbox", 0);
+    obs_property_list_add_int(treatment, "Customize Glowbox Effects", 2);
+    obs_property_list_add_int(treatment, "Exclude from Glowbox + Color Tweaks", 1);
     obs_property_set_modified_callback(treatment, treatment_changed);
     obs_property_set_long_description(treatment,
-                                      "Choose how this source participates. Exclude skips scene effects, "
-                                      "with optional glow. Selected effects only uses the controls below. "
-                                      "Follow scene keeps scene effects and allows individual adjustments.");
-    auto *match_override = obs_properties_add_bool(properties, "adjust_match", "Override Color Match");
-    obs_property_set_modified_callback(match_override, treatment_changed);
-    obs_property_set_long_description(
-        match_override, "Off uses the scene's Color Match setting. On sets a separate amount for this "
-                        "source, using the same Match From reference. Matching is applied once.");
-    obs_property_set_visible(match_override, false);
-    auto *match = obs_properties_add_float_slider(properties, "source_match", "Color Match", 0, 1, .01);
-    obs_property_set_long_description(
-        match,
-        "Match this source to the reference chosen under Color Match in the scene compositor. 0 skips "
-        "matching. 1 applies full matching. Color Correction and reactive lighting have their own controls.");
-    obs_property_set_visible(match, false);
-    auto *color_override = obs_properties_add_bool(properties, "adjust_color", "Additional Color Adjustment");
+        "New filters exclude the source, useful for chat or alerts. Customize keeps normal particle layering. Color Tweaks lets an excluded source use color adjustments, Color Match and optional reactive light.");
+    auto *screen = obs_properties_create();
+    auto *produce = obs_properties_add_float_slider(
+        screen, "produce_effects", "Send to Screen Effects", 0, 1, .01);
+    obs_property_set_long_description(produce,
+        "Send controls how much this source contributes to the scene effect. Receive controls how much of the result covers this source.");
+    obs_properties_add_float_slider(screen, "receive_effects", "Receive Screen Effects", 0, 1, .01);
+    obs_properties_add_group(properties, "screen_effects", "Screen Effects", OBS_GROUP_NORMAL, screen);
+    auto *color = obs_properties_create();
+    obs_properties_add_group(properties, "color_adjustment", "Source Color", OBS_GROUP_NORMAL, color);
+    auto *color_override = obs_properties_add_bool(color, "adjust_color", "Adjust Source Color");
     obs_property_set_modified_callback(color_override, treatment_changed);
-    obs_property_set_long_description(
-        color_override, "Make an extra exposure, saturation or tint adjustment before the scene's effects. "
-                        "Off keeps the saved values and uses the scene normally.");
-    obs_property_set_visible(color_override, false);
     auto *correction =
-        obs_properties_add_bool(properties, "source_correction", "Additional Color Adjustment");
+        obs_properties_add_bool(color, "source_correction", "Adjust Source Color");
     obs_property_set_modified_callback(correction, treatment_changed);
-    obs_property_set_long_description(correction,
-                                      "Adjust this source's exposure, saturation and tint before Color Match "
-                                      "and reactive lighting. Turning this off keeps the saved values.");
-    obs_properties_add_float_slider(properties, "source_exposure", "Exposure", -3, 3, .01);
-    auto *saturation =
-        obs_properties_add_float_slider(properties, "source_saturation_adjust", "Saturation", -1, 1, .01);
-    obs_property_set_long_description(
-        saturation, "0 keeps the current saturation. -1 removes color; positive values strengthen it.");
-    auto *tint = obs_properties_add_color(properties, "source_tint", "Tint");
-    obs_property_set_long_description(
-        tint, "Tint this source with the selected color. White leaves the tint unchanged.");
+    obs_properties_add_float_slider(color, "source_exposure", "Exposure", -3, 3, .01);
+    exposure_units(properties, "source_exposure");
+    obs_properties_add_float_slider(color, "source_saturation_adjust", "Saturation", -1, 1, .01);
+    obs_properties_add_color(color, "source_tint", "Tint");
+    auto *matching = obs_properties_create();
+    obs_properties_add_group(properties, "matching", "Color Match", OBS_GROUP_NORMAL, matching);
+    auto *match_override = obs_properties_add_bool(matching, "adjust_match", "Custom Color Match");
+    obs_property_set_modified_callback(match_override, treatment_changed);
+    obs_property_set_long_description(match_override,
+        "Off follows Compositor's Color Match. On sets a separate amount for this source.");
+    auto *match = obs_properties_add_float_slider(matching, "source_match", "Color Match Amount", 0, 1, .01);
+    obs_property_set_long_description(match,
+        "Choose the reference under Match From in Compositor.");
+    auto *lighting = obs_properties_create();
+    obs_properties_add_float_slider(lighting, "receive_spotlight", "Glowbox Light", 0, 1, .01);
+    auto *rays = obs_properties_add_float_slider(lighting, "receive_rays", "Light Rays", 0, 1, .01);
+    obs_property_set_long_description(rays,
+        "A selected Subject always stays in front of rays, even at full strength.");
+    obs_properties_add_group(properties, "lighting", "Lighting", OBS_GROUP_NORMAL, lighting);
     auto *reactive_override =
-        obs_properties_add_bool(properties, "adjust_reactive", "Override Reactive Color");
+        obs_properties_add_bool(lighting, "adjust_reactive", "Custom Reactive Light");
     obs_property_set_modified_callback(reactive_override, treatment_changed);
-    obs_property_set_long_description(
-        reactive_override,
-        "Off uses the scene's receiving settings. On sets how much colored reactive light this source "
-        "receives. Exposure, including Follow Source Brightness, stays controlled by the scene.");
-    obs_property_set_visible(reactive_override, false);
-    auto *reactive = obs_properties_add_bool(properties, "source_reactive_enabled", "Receive Reactive Color");
+    obs_property_set_long_description(reactive_override,
+        "Off follows Compositor's Reactive Lighting. On sets a separate amount for this source.");
+    auto *reactive = obs_properties_add_bool(lighting, "source_reactive_enabled", "Add Reactive Light");
     obs_property_set_modified_callback(reactive, treatment_changed);
     obs_property_set_long_description(reactive,
-                                      "Add colored light from the source chosen under React To in the scene "
-                                      "compositor. Turning this off keeps the saved Reactive Color Amount.");
-    auto *reactive_amount =
-        obs_properties_add_float_slider(properties, "source_reactive", "Reactive Color Amount", 0, 1, .01);
-    obs_property_set_long_description(
-        reactive_amount, "Use React To and Color Strength from the scene compositor. 0 adds no reactive "
-                         "light. 1 receives the full amount. This works even when Also Color the Background "
-                         "is off. The source does not receive its own light through this control.");
-    for (auto *key : {"source_correction", "source_exposure", "source_saturation_adjust", "source_tint",
-                      "source_reactive_enabled", "source_reactive"})
-        obs_property_set_visible(obs_properties_get(properties, key), false);
-    auto *screen = obs_properties_create();
-    auto *produce =
-        obs_properties_add_float_slider(screen, "produce_effects", "Contribution to Effect", 0, 1, .01);
-    obs_property_set_long_description(
-        produce, "How much this source contributes to the scene's glow, diffusion or soft light. 0 removes "
-                 "its contribution. 1 keeps the full contribution. This does not control reactive lighting.");
-    auto *receive = obs_properties_add_float_slider(screen, "receive_effects", "Effect Received", 0, 1, .01);
-    obs_property_set_long_description(
-        receive, "How strongly the scene's glow, diffusion or soft light affects this source. 0 skips Screen "
-                 "Effects on this source. 1 uses the full scene effect. Other scene settings, including "
-                 "exposure, color, reactive lighting, rim light and authored lighting, still apply.");
-    auto *screen_group =
-        obs_properties_add_group(properties, "screen_effects", "Screen Effects", OBS_GROUP_NORMAL, screen);
-    obs_property_set_visible(screen_group, false);
-    auto *lighting = obs_properties_create();
-    auto *spotlight =
-        obs_properties_add_float_slider(lighting, "receive_spotlight", "Receive Glowbox Light", 0, 1, .01);
-    obs_property_set_long_description(
-        spotlight,
-        "Control lighting from the Glowbox Light source, including its tint and shade. 0 removes that light "
-        "from this source. 1 receives it fully. Scene exposure and other effects still apply.");
-    obs_property_set_visible(spotlight, false);
-    auto *rays = obs_properties_add_float_slider(lighting, "receive_rays", "Receive Rays", 0, 1, .01);
-    obs_property_set_long_description(rays, "Blend rays over this source. 0 keeps it clear. The subject "
-                                            "selected in the compositor stays in front of rays.");
-    obs_property_set_visible(rays, false);
-    auto *lighting_group =
-        obs_properties_add_group(properties, "lighting", "Lighting", OBS_GROUP_NORMAL, lighting);
-    obs_property_set_visible(lighting_group, false);
-    // OBS groups span the form, so a child label cannot shift the toggle or help text.
+        "Adds colored light from the source chosen under React To in Compositor.");
+    obs_properties_add_float_slider(lighting, "source_reactive", "Reactive Light Amount", 0, 1, .01);
+    // OBS groups span the form, so a child label cannot shift the toggle or slider.
     auto *controls = obs_properties_create();
     auto *toggle = obs_properties_add_group(properties, "receive_light_enabled", "Allow Glow Spill",
                                             OBS_GROUP_CHECKABLE, controls);
-    obs_property_set_modified_callback(toggle, receive_light_changed);
-    obs_property_set_long_description(
-        toggle, "Let surrounding light from Screen Effects spill onto this source. The other scene effects "
-                "stay excluded. Turning this off keeps the saved Glow Spill Amount.");
-    auto *amount = obs_properties_add_float_slider(controls, "receive_light", "Glow Spill Amount", 0, 1, .01);
-    obs_property_set_long_description(amount,
-                                      "How much surrounding glow reaches this source. 0 adds none. 1 allows "
-                                      "the full amount. This does not control reactive lighting.");
-    obs_property_set_visible(amount, false);
-    exposure_units(properties, "source_exposure");
-    if (data) {
-        auto *settings = obs_source_get_settings(static_cast<SourceControlsFilter *>(data)->source);
-        receive_light_changed(properties, nullptr, settings);
-        treatment_changed(properties, nullptr, settings);
-        obs_data_release(settings);
-    }
-    obs_properties_add_text(properties, "help",
-                            "Each receiving scene needs Glowbox Compositor. To adjust a whole group or "
-                            "nested scene, add Source Controls to that group or scene.",
-                            OBS_TEXT_INFO);
+    obs_property_set_modified_callback(toggle, treatment_changed);
+    obs_property_set_long_description(toggle,
+        "Allows nearby highlights to spill over the edges of this excluded source.");
+    obs_properties_add_float_slider(controls, "receive_light", "Glow Spill Amount", 0, 1, .01);
+    auto *settings = data ? obs_source_get_settings(static_cast<SourceControlsFilter *>(data)->source)
+                          : obs_data_create();
+    if (!data)
+        source_controls_defaults(settings);
+    treatment_changed(properties, nullptr, settings);
+    obs_data_release(settings);
     add_glowbox_footer(properties);
     return properties;
 }
@@ -325,33 +272,40 @@ SourcePolicy source_policy(obs_source_t *source) {
     }
     return result;
 }
+static bool collect_scene_features(obs_scene_t *, obs_sceneitem_t *item, void *opaque) {
+    if (!obs_sceneitem_visible(item))
+        return true;
+    auto &f = *static_cast<SceneFeatures *>(opaque);
+    obs_source_t *source = obs_sceneitem_get_source(item);
+    const auto p = source_policy(source);
+    f.exclusions |= p.receive >= 0;
+    f.screen |= p.produce_effects != 1 || p.receive_effects != 1;
+    f.reactive |= p.reactive > 0 || p.reactive_override > 0;
+    f.reactive_overrides |= p.reactive_override >= 0;
+    f.light |= p.receive_spotlight != 1;
+    f.rays |= p.receive_rays != 1;
+    f.treatment |= has_source_treatment(p);
+    if (obs_sceneitem_is_group(item))
+        obs_scene_enum_items(obs_sceneitem_group_get_scene(item), collect_scene_features, opaque);
+    return true;
+}
 // One traversal per composition. Keep this snapshot local to a render so
 // property edits and shared-source changes never wait for a cache invalidation.
 SceneFeatures scene_features(obs_scene_t *scene) {
     SceneFeatures result;
     if (scene && source_controls_instance_count.load(std::memory_order_relaxed))
-        obs_scene_enum_items(
-            scene,
-            [](obs_scene_t *, obs_sceneitem_t *item, void *opaque) {
-                if (!obs_sceneitem_visible(item))
-                    return true;
-                auto &f = *static_cast<SceneFeatures *>(opaque);
-                const auto p = source_policy(obs_sceneitem_get_source(item));
-                f.exclusions |= p.receive >= 0;
-                f.screen |= p.produce_effects != 1 || p.receive_effects != 1;
-                f.reactive_overrides |= p.reactive_override >= 0;
-                f.light |= p.receive_spotlight != 1;
-                f.rays |= p.receive_rays != 1;
-                f.treatment |= has_source_treatment(p);
-                return true;
-            },
-            &result);
+        obs_scene_enum_items(scene, collect_scene_features, &result);
     return result;
 }
 static bool find_source_treatment(obs_scene_t *, obs_sceneitem_t *item, void *data) {
-    const auto p = source_policy(obs_sceneitem_get_source(item));
-    if (obs_sceneitem_visible(item) && has_source_treatment(p))
+    if (!obs_sceneitem_visible(item))
+        return true;
+    obs_source_t *source = obs_sceneitem_get_source(item);
+    const auto p = source_policy(source);
+    if (has_source_treatment(p))
         *static_cast<bool *>(data) = true;
+    if (!*static_cast<bool *>(data) && obs_sceneitem_is_group(item))
+        obs_scene_enum_items(obs_sceneitem_group_get_scene(item), find_source_treatment, data);
     return true;
 }
 bool scene_has_source_treatment(obs_scene_t *scene) {
@@ -363,9 +317,12 @@ bool scene_has_source_treatment(obs_scene_t *scene) {
 static bool find_source_reactive(obs_scene_t *, obs_sceneitem_t *item, void *data) {
     if (!obs_sceneitem_visible(item))
         return true;
-    const auto policy = source_policy(obs_sceneitem_get_source(item));
+    obs_source_t *source = obs_sceneitem_get_source(item);
+    const auto policy = source_policy(source);
     if (policy.reactive > 0 || policy.reactive_override > 0)
         *static_cast<bool *>(data) = true;
+    if (!*static_cast<bool *>(data) && obs_sceneitem_is_group(item))
+        obs_scene_enum_items(obs_sceneitem_group_get_scene(item), find_source_reactive, data);
     return true;
 }
 bool scene_has_source_reactive(obs_scene_t *scene) {

@@ -50,6 +50,8 @@ float3 BoundedReactiveAt(float3 baseline, float2 uv, float color_receive, float 
     return lerp(float3(targetY,targetY,targetY),result,fit);
 }
 
+uniform bool bounded_has_atmosphere = false;
+uniform texture2d bounded_atmosphere;
 float3 BoundedReactiveWeighted(float3 baseline, float2 uv, float participation) {
     if (!bounded_enabled || participation<=.000001) return baseline;
     float4 mask=bounded_mask.SampleLevel(bounded_sampler,uv,0.0);
@@ -60,6 +62,14 @@ float3 BoundedReactiveWeighted(float3 baseline, float2 uv, float participation) 
         float4 custom=bounded_overrides.SampleLevel(bounded_sampler,uv,0.0);
         color_receive=saturate(custom.b/max(custom.a-custom.r,.00001));
         exposure_receive=color_receive;
+    }
+    if (bounded_has_atmosphere) {
+        float4 particles = bounded_atmosphere.SampleLevel(bounded_sampler, uv, 0.0);
+        float alpha = particles.a + mask.a * (1.0 - particles.a);
+        float amount = particles.g / max(alpha, .00001);
+        float custom = particles.r / max(alpha, .00001);
+        color_receive = color_receive * (1.0 - amount) + custom;
+        exposure_receive = exposure_receive * (1.0 - amount) + custom;
     }
     color_receive*=participation;
     exposure_receive*=participation;

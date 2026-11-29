@@ -12,7 +12,7 @@
 #ifdef _WIN32
 #include <windows.h>
 #endif
-#include "renderer_shader.hpp"
+#include "compositor/native_renderer.hpp"
 namespace glowbox {
 namespace {
 std::atomic<ShaderPreparation> state{ShaderPreparation::Idle};
@@ -22,17 +22,14 @@ std::thread worker;
 std::mutex start_mutex;
 } // namespace
 std::string native_effect_source() {
-    std::string source;
-    for (const char *part : kRendererShaderParts)
-        source += part;
-    return source;
+    return native_renderer_shader_source();
 }
 ShaderPreparation shader_preparation_state() {
     return state.load(std::memory_order_acquire);
 }
 ShaderPreparation request_shader_preparation([[maybe_unused]] const std::string &support) {
     std::lock_guard<std::mutex> lock(start_mutex);
-    if (state.load() != ShaderPreparation::Idle)
+    if (stopping.load() || state.load() != ShaderPreparation::Idle)
         return state.load();
 #ifndef _WIN32
     state = ShaderPreparation::Unsupported;
@@ -57,6 +54,7 @@ ShaderPreparation request_shader_preparation([[maybe_unused]] const std::string 
             SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
             graphics_t *context = nullptr;
             bool ok = false;
+            std::filesystem::path probe;
             try {
                 // If the cache cannot persist bytecode, main-context creation would
                 // compile again and freeze OBS. Fail visibly instead of doing that.
@@ -66,7 +64,7 @@ ShaderPreparation request_shader_preparation([[maybe_unused]] const std::string 
                 auto cache = std::filesystem::u8path(cache_path);
                 bfree(cache_path);
                 std::filesystem::create_directories(cache);
-                auto probe = cache / ("glowbox-write-" + std::to_string(GetCurrentProcessId()) + ".tmp");
+                probe = cache / ("glowbox-write-" + std::to_string(GetCurrentProcessId()) + ".tmp");
                 {
                     std::ofstream file(probe, std::ios::binary);
                     file << "probe";
@@ -75,11 +73,15 @@ ShaderPreparation request_shader_preparation([[maybe_unused]] const std::string 
                         throw std::runtime_error("shader cache is not writable");
                 }
                 std::filesystem::remove(probe);
+                probe.clear();
                 if (stopping.load())
                     return;
                 if (gs_create(&context, "libobs-d3d11", adapter) != GS_SUCCESS)
                     throw std::runtime_error("preparation context unavailable");
                 gs_enter_context(context);
+                struct ContextLeave {
+                    ~ContextLeave() { gs_leave_context(); }
+                } leave;
                 for (const auto *source : {&support, &native}) {
                     if (stopping.load())
                         break;
@@ -93,9 +95,12 @@ ShaderPreparation request_shader_preparation([[maybe_unused]] const std::string 
                         throw std::runtime_error("shader compilation failed");
                     gs_effect_destroy(effect);
                 }
-                gs_leave_context();
                 ok = !stopping.load();
             } catch (const std::exception &e) {
+                if (!probe.empty()) {
+                    std::error_code ec;
+                    std::filesystem::remove(probe, ec);
+                }
                 blog(LOG_ERROR, "[Glowbox] shader preparation failed: %s", e.what());
             }
             // Destroy only the worker's resources. It never uses OBS's render context
@@ -114,9 +119,14 @@ ShaderPreparation request_shader_preparation([[maybe_unused]] const std::string 
     return state.load();
 }
 void stop_shader_preparation() {
-    stopping = true;
-    if (worker.joinable())
-        worker.join();
+    std::thread active_worker;
+    {
+        std::lock_guard<std::mutex> lock(start_mutex);
+        stopping = true;
+        active_worker = std::move(worker);
+    }
+    if (active_worker.joinable())
+        active_worker.join();
     obs_enter_graphics();
     release_shader_preparation_badge();
     obs_leave_graphics();

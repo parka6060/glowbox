@@ -1,0 +1,1202 @@
+uniform float4x4 particle_transform;
+uniform float4 particle_crop;
+uniform bool particle_has_coverage = false;
+uniform texture2d particle_coverage;
+uniform float particle_size;
+uniform int particle_shape;
+uniform float3 particle_end_color = {0.043, 0.039, 0.035};
+uniform float particle_seed;
+uniform float particle_time;
+uniform float particle_motion_speed = 1.0;
+uniform float particle_response;
+uniform float particle_shadow_darkening = 0.0;
+uniform float particle_opacity;
+uniform bool particle_has_protection = false;
+uniform texture2d particle_protection;
+uniform texture2d particle_field;
+uniform texture2d particle_body_field;
+uniform bool particle_has_body = false;
+uniform bool particle_has_emission = true;
+uniform bool particle_render_body = false;
+uniform float particle_exposure;
+uniform bool particle_volume;
+uniform float particle_depth_scale = 1.0;
+uniform bool particle_behind_subject = false;
+uniform float particle_size_variation;
+uniform float particle_softness;
+uniform float particle_emission;
+uniform float particle_body;
+uniform bool particle_fleck = false;
+uniform bool particle_ash = false;
+uniform float4 particle_color;
+uniform float particle_source_exposure = 1.0;
+uniform float particle_source_saturation = 1.0;
+uniform float3 particle_source_tint = {1.0,1.0,1.0};
+uniform float particle_cast_light;
+uniform float particle_light_range;
+uniform bool particle_light_group_clip = false;
+uniform int particle_cast_light_depth = 0;
+uniform float particle_receiver_plane;
+uniform bool particle_has_lighting;
+uniform texture2d particle_lighting;
+uniform float2 particle_light_texel;
+uniform float particle_rain_splashes;
+uniform float particle_splash_size;
+uniform float particle_splash_variation = .35;
+
+float RainContactDepth(float plane) {
+    return 1.0 - smoothstep(.015, .06, abs(plane - spotlight_plane_scale));
+}
+
+float ParticleHash(float value) {
+    return frac(sin(value * 12.9898 + particle_seed * .137) * 43758.5453);
+}
+struct ParticleVertex {
+    float4 pos : POSITION;
+    float4 motion : TEXCOORD0;
+    float4 identity : TEXCOORD1;
+    float4 state : TEXCOORD2;
+    float2 id_heat : TEXCOORD3;
+};
+struct ParticlePixel {
+    float4 pos : POSITION;
+    float2 shape : TEXCOORD0;
+    float2 local : TEXCOORD1;
+    float2 scene_uv : TEXCOORD2;
+    float4 metrics : TEXCOORD3;
+    float4 detail : TEXCOORD4;
+    float4 ember_info : TEXCOORD5;
+    float heat : TEXCOORD6;
+};
+struct ParticleState {
+    float2 start;
+    float2 center;
+    float2 velocity;
+    float grain;
+    float plane;
+    float grain_radius;
+    float radius;
+    float pixel_radius;
+    float variation;
+    float pulse;
+    float opacity;
+    float tint_mix;
+    float spin_angle;
+};
+float ParticleTransformScale() {
+    float2 axis_x = mul(float4(1.0, 0.0, 0.0, 0.0), particle_transform).xy;
+    float2 axis_y = mul(float4(0.0, 1.0, 0.0, 0.0), particle_transform).xy;
+    return max(.001, min(length(axis_x), length(axis_y)));
+}
+ParticleState ParticleAt(ParticleVertex v) {
+    float id = v.id_heat.x;
+    ParticleState p;
+    p.start = v.identity.xy;
+    p.center = v.motion.xy;
+    p.velocity = v.motion.zw;
+    p.grain = v.identity.z;
+    p.plane = v.identity.w;
+    p.opacity = v.state.x;
+    p.pulse = v.state.y;
+    p.tint_mix = v.state.z;
+    p.spin_angle = v.state.w;
+
+    float base_projection = particle_volume ? .75 / max(p.plane, .45) : 1.0;
+    float projection = base_projection;
+    float near_cam = saturate((.88 - p.plane) / .43);
+    float near_curve = near_cam * near_cam * near_cam;
+    if (particle_depth_scale < 1.0) {
+        projection = lerp(1.0, base_projection, saturate(particle_depth_scale));
+    } else if (particle_depth_scale > 1.0) {
+        projection = base_projection * (1.0 + (particle_depth_scale - 1.0) * 3.8 * near_curve);
+    }
+    float grain_scale = particle_shape == 4
+        ? lerp(1.0, .45 + 1.35 * p.grain * p.grain, particle_size_variation)
+        : lerp(1.0, .16 + 1.3 * pow(p.grain, 3.5), particle_size_variation);
+    p.grain_radius = particle_size * grain_scale * projection;
+    bool symbol = ParticleIsSymbol(particle_shape) && !particle_fleck;
+    bool custom_image = ParticleIsCustomImage(particle_shape) && !particle_fleck;
+    if (custom_image) {
+        grain_scale = lerp(1.0, .55 + .90 * p.grain, particle_size_variation);
+        p.grain_radius = particle_size * grain_scale * projection;
+    }
+    if (!symbol && particle_depth_scale > 1.0) {
+        float base_grain_radius = particle_size * grain_scale * base_projection;
+        float max_fg_radius = custom_image ? 180.0 : (particle_shape == 4 ? 18.0 : 52.0);
+        p.grain_radius = min(p.grain_radius, max(base_grain_radius, max_fg_radius));
+    }
+    float near_symbol = saturate((spotlight_plane_scale - p.plane) / .28);
+    if (symbol) {
+        grain_scale = lerp(1.0, .24 + 1.65 * pow(p.grain, 2.8), particle_size_variation);
+        float foreground_variation = lerp(1.0, .55 + 1.10 * pow(ParticleHash(id + 919.0), 2.0), near_symbol);
+        float symbol_scale = (1.0 + 4.5 * near_symbol * near_symbol) * foreground_variation;
+        float close_scale = smoothstep(.30, .65, near_symbol);
+        float close_radius = lerp(75.0, 145.0, ParticleHash(id + 919.0)) * particle_size / 12.0;
+        if (particle_depth_scale != 1.0) {
+            float down = saturate(particle_depth_scale);
+            float symbol_proj = particle_depth_scale < 1.0
+                ? lerp(1.0, base_projection, down)
+                : base_projection;
+            symbol_scale = lerp(1.0, symbol_scale, down);
+            close_scale *= down;
+            float base_symbol_radius = max(particle_size * grain_scale * symbol_proj * symbol_scale,
+                                           close_radius * close_scale);
+            if (particle_depth_scale > 1.0) {
+                base_symbol_radius = min(base_symbol_radius * (1.0 + (particle_depth_scale - 1.0) * .45 * near_curve),
+                                         max(base_symbol_radius, 165.0));
+            }
+            p.grain_radius = base_symbol_radius;
+        } else {
+            p.grain_radius = particle_size * grain_scale * projection * symbol_scale;
+            p.grain_radius = max(p.grain_radius, close_radius * close_scale);
+        }
+    }
+
+    float scale = ParticleTransformScale();
+    p.pixel_radius = .65 / scale;
+    // Focus follows the subject plane, independent of the grain's physical size.
+    float defocus = particle_softness * 2.5 * abs(1.0 / max(p.plane, .45) - 1.0 / max(spotlight_plane_scale, .45));
+    if (particle_volume) {
+        float near_rain = particle_shape == 4 ? saturate((spotlight_plane_scale - p.plane) / .3) : 0.0;
+        defocus *= lerp(4.0, 12.0, near_rain);
+    }
+    if (symbol) {
+        defocus = sqrt(defocus * defocus * 12.25 + pow(p.grain_radius * near_symbol, 2.0));
+        defocus = min(defocus, p.grain_radius * .85 + p.pixel_radius);
+    } else if (custom_image) {
+        float custom_depth_dist = abs(1.0 / max(p.plane, .45) - 1.0 / max(spotlight_plane_scale, .45));
+        float custom_blur = particle_softness * custom_depth_dist * (particle_volume ? 2.4 : .85);
+        defocus = p.grain_radius * min(custom_blur, 2.2);
+    }
+    p.radius = sqrt(p.grain_radius * p.grain_radius + defocus * defocus + p.pixel_radius * p.pixel_radius);
+    p.variation = custom_image ? 1.0
+        : (particle_shape == 4
+            ? .2 + .8 * pow(ParticleHash(id + 601), 1.5)
+            : .15 + .85 * pow(ParticleHash(id + 601), 2.0));
+    return p;
+}
+float ParticlePad(float focus, float radius) {
+    bool custom_image = ParticleIsCustomImage(particle_shape) && !particle_fleck;
+    if (custom_image && !ParticleIsSymbol(particle_shape)) return 1.0;
+    if (!particle_fleck && ParticleIsSymbol(particle_shape)) {
+        if (particle_symbol_style) return 2.5;
+        float level = saturate((1.0 - focus * focus) * .90);
+        return clamp(1.45 + level * 1.10, 1.45, 2.5);
+    }
+    if (!particle_fleck && particle_shape == 2) return lerp(2.25, 1.30, smoothstep(.5, .85, focus));
+    if (!particle_fleck && particle_shape == 1) return lerp(2.25, 1.30, smoothstep(.60, .90, focus));
+    if (!particle_fleck && (particle_shape == 0 || particle_shape == 5)) return 2.20;
+    return 2.5;
+}
+bool ParticleOutsideCrop(float2 center, float reach) {
+    return particle_opacity <= 0.0 ||
+           center.x + reach < particle_crop.x || center.x - reach > particle_crop.z ||
+           center.y + reach < particle_crop.y || center.y - reach > particle_crop.w;
+}
+struct ParticleQuadGeom {
+    float focus;
+    float angle;
+    float aspect;
+    float face_width;
+    float material_turn;
+    float ember_seed;
+    float tumble_cos;
+    float quad_radius;
+    float scattering;
+};
+ParticleQuadGeom BuildParticleQuadGeom(ParticleState p, float id, bool custom_image) {
+    ParticleQuadGeom g;
+    // Defocus spreads the grain's light over a larger area.
+    g.focus = saturate(p.grain_radius * p.grain_radius / max(p.radius * p.radius, .00001));
+    g.angle = p.spin_angle;
+    // Keep tumble rates in hundredths so ParticleMotion's 100-turn spin period stays seamless.
+    g.aspect = 1.0;
+    g.face_width = 1.0;
+    g.material_turn = p.tint_mix;
+    float shape_rng = ParticleHash(id + 5.7);
+    g.ember_seed = ParticleHash(id + 173.3);
+    g.tumble_cos = 1.0;
+    if (particle_fleck) {
+        float tumble = g.angle + p.start.y * 13.0;
+        g.angle = p.start.x * 6.2831853 + tumble;
+        g.aspect = lerp(.90, 1.65, shape_rng);
+        g.tumble_cos = cos(tumble * .73 + shape_rng * 6.2831853);
+        g.face_width = .38 + .62 * abs(g.tumble_cos);
+    } else if (custom_image) {
+        g.angle = p.spin_angle;
+    } else if (particle_shape == 1) {
+        g.aspect = lerp(1.25, 2.55, shape_rng);
+    } else if (particle_shape == 2) {
+        // CPU motion supplies the same independent bank used for lateral travel.
+        g.aspect = lerp(1.15, 1.45, shape_rng);
+        g.face_width = 1.0 - .70 * g.material_turn * g.material_turn;
+    } else if (particle_shape == 3) {
+        g.aspect = .82;
+    } else if (ParticleIsSymbol(particle_shape)) {
+        g.angle = (p.start.x - .5) * .55 + sin(particle_time * (.23 + p.grain * .43) + p.start.y * 19.0) * .18 + p.spin_angle;
+    } else if (particle_shape == 5) {
+        float tumble = g.angle + p.start.y * 19.0;
+        g.angle = p.start.x * 6.2831853 + sin(tumble * .47) * .8 + tumble * .3;
+        g.aspect = lerp(1.0, 1.38, shape_rng);
+    }
+    float bokeh_amount = (particle_shape == 3 || custom_image) ? 0.0 : (1.0 - smoothstep(.30, .58, g.focus)) * saturate(particle_softness - .20);
+    g.aspect = lerp(g.aspect, 1.0, bokeh_amount * .65);
+    g.aspect = max(g.aspect, min(1.0, p.pixel_radius / max(p.radius, .00001)));
+    g.face_width = lerp(1.0, g.face_width, g.focus);
+    float custom_spread = lerp(1.0, 1.18, saturate(1.0 - g.focus));
+    g.quad_radius = custom_image && !ParticleIsSymbol(particle_shape)
+        ? (p.grain_radius * 1.335 * custom_spread) : p.radius;
+    g.scattering = custom_image ? 1.0 : g.focus * (particle_shape == 5 ? .45 + .55 * p.grain : p.variation);
+    return g;
+}
+ParticlePixel ParticleVS(ParticleVertex v) {
+    ParticleState p = ParticleAt(v);
+    float2 corner = v.pos.xy;
+    bool custom_image = ParticleIsCustomImage(particle_shape) && !particle_fleck;
+    ParticleQuadGeom geom = BuildParticleQuadGeom(p, v.id_heat.x, custom_image);
+    float pad = ParticlePad(geom.focus, p.radius);
+    float2 offset = corner * float2(geom.face_width, geom.aspect) * geom.quad_radius * pad;
+    float2 rotated = float2(offset.x * cos(geom.angle) - offset.y * sin(geom.angle),
+                            offset.x * sin(geom.angle) + offset.y * cos(geom.angle));
+    // Round particles retain their original axis-aligned quad.
+    float2 local = p.center + (!particle_fleck && particle_shape == 0 ? corner * geom.quad_radius * pad : rotated);
+    float4 center_pos = mul(float4(p.center, 0, 1), particle_transform);
+    float4 position = mul(float4(local, 0, 1), particle_transform);
+    bool culled = p.opacity <= 0.0 || (!particle_fleck && ParticleUsesCustomImage(particle_shape) && particle_custom_image_count <= .5) ||
+                  ParticleOutsideCrop(p.center, geom.quad_radius * pad * 1.45 * max(1.0, geom.aspect));
+    ParticlePixel result;
+    result.pos = culled ? float4(0.0, 0.0, 0.0, 1.0) : mul(position, ViewProj);
+    result.shape = corner * pad;
+    result.local = local;
+    result.scene_uv = position.xy / spotlight_canvas;
+    result.metrics = float4(p.plane, geom.scattering, p.pulse, v.id_heat.x);
+    result.detail = float4(geom.focus, p.grain, p.opacity, geom.material_turn);
+    result.heat = v.id_heat.y;
+    result.ember_info = float4(geom.ember_seed, geom.tumble_cos, center_pos.xy / spotlight_canvas);
+    return result;
+}
+float ParticleFalloff(float2 uv, float plane) {
+    if (spotlight_falloff <= 0.0) return 1.0;
+    uv = SceneReferenceUV(uv, plane);
+    float2 metric = float2(spotlight_canvas.x / spotlight_canvas.y, 1.0);
+    float3 ray = float3((uv - spotlight_emitter) * metric, -spotlight_height * plane);
+    float reference = spotlight_height / max(-spotlight_axis.z, .001);
+    float ratio = reference / max(length(ray), .00001);
+    // Suspended grains receive light by distance, without the wall's incidence factor.
+    return lerp(1.0, clamp(ratio * ratio, 0.0, 4.0), spotlight_falloff);
+}
+uniform texture2d particle_colour_field;
+uniform float2 particle_colour_size;
+uniform float particle_match = 0;
+uniform bool particle_treated = false;
+uniform float particle_reactive = 0;
+uniform float particle_follow = 0;
+uniform float particle_reactive_override = -1;
+
+// Reuse the scene analysis, the last row holds Color Match and brightness following.
+float4 ParticleColourField(AnalysisVertex v) : TARGET {
+    if (v.pos.y >= particle_colour_size.y - 1.0) {
+        if (v.pos.x < 1.0) return auto_image.SampleLevel(linear_sampler, float2(.5,.5), 0.0);
+        return float4(FollowBrightnessGain(true), 0, 0, 0);
+    }
+    float2 uv = v.pos.xy / float2(particle_colour_size.x, particle_colour_size.y - 1.0);
+    float4 light = ReactiveLightAt(uv);
+    return float4(light.rgb * light.a, light.a);
+}
+technique ParticleColourField { pass { vertex_shader = AnalysisPositionVS(v); pixel_shader = ParticleColourField(v); } }
+
+float3 ParticleColour(float3 color, float2 local_uv, float2 scene_uv) {
+    if (particle_match > 0.0) {
+        float2 uv = float2(.5, particle_colour_size.y - .5) / particle_colour_size;
+        float4 sample = particle_colour_field.SampleLevel(linear_sampler, uv, 0.0);
+        color = ToLinear(ToDisplay(max(color, 0.0)) * lerp(float3(1,1,1), AutoTintFromSample(sample, local_uv), particle_match));
+    }
+    if (particle_reactive > 0.0 || particle_follow > 0.0) {
+        float2 size = float2(particle_colour_size.x, particle_colour_size.y - 1.0);
+        float2 uv = clamp(scene_uv * size, float2(.5,.5), size - .5) / particle_colour_size;
+        float4 field = particle_colour_field.SampleLevel(linear_sampler, uv, 0.0);
+        float4 light = float4(field.rgb / max(field.a, .00001), field.a);
+        float gain = particle_colour_field.SampleLevel(linear_sampler, float2(1.5, particle_colour_size.y - .5) / particle_colour_size, 0.0).r;
+        color *= pow(max(gain, .00001), particle_follow);
+        color = ReactiveSurface(color, light, reactive_strength * particle_reactive * light.a);
+    }
+    return color;
+}
+uniform bool particle_render_excluded = false;
+uniform float particle_screen_contribution = 1.0;
+float4 ParticleScreenContribution(float4 color) {
+    if (particle_render_excluded) color.rgb *= 1.0 - particle_screen_contribution;
+    return color;
+}
+float4 ParticleTreatment(float4 color, float coverage_alpha, float2 local, float2 scene_uv) {
+    if ((particle_match > 0.0 || particle_reactive > 0.0 || particle_follow > 0.0) && coverage_alpha > .000001)
+        color.rgb = ParticleColour(color.rgb / coverage_alpha, local / float2(1920,1080), scene_uv) * coverage_alpha;
+    return ParticleScreenContribution(color);
+}
+float4 FinalizeParticleColor(float4 color, float2 local, float2 scene_uv) {
+    return particle_treated ? ParticleTreatment(color, color.a, local, scene_uv)
+                            : ParticleScreenContribution(color);
+}
+uniform bool particle_participation_mask = false;
+uniform float particle_screen_receive = 1.0;
+uniform float particle_rays_receive = 1.0;
+float4 ParticleReactiveMask(float coverage_alpha) {
+    if (particle_participation_mask)
+        return float4(particle_screen_receive, particle_rays_receive, 0, 1) * coverage_alpha;
+    float custom = particle_reactive_override >= 0.0 ? coverage_alpha : 0.0;
+    return float4(custom * max(particle_reactive_override, 0.0), custom, 0, coverage_alpha);
+}
+
+float3 ParticleCorrection(float3 color) {
+    float luma = dot(color, float3(.2126,.7152,.0722));
+    return max(lerp(float3(luma,luma,luma), color, particle_source_saturation), 0.0) * particle_source_exposure * particle_source_tint;
+}
+float Square(float x) {
+    return x * x;
+}
+struct EmberSurface {
+    float coverage;
+    float core;
+    float face_shade;
+};
+EmberSurface EmberProfile(float2 position, float seed, float tumble_cos, float focus) {
+    float s1 = seed;
+    float s2 = frac(seed * 13.37 + .19);
+    float s3 = frac(seed * 29.71 + .43);
+    float2 p = position;
+    float boundary = 0.0;
+    float hot_core = 0.0;
+    // Four independent procedural cinder silhouettes, uncoupled from grain size.
+    if (s1 < .28) {
+        float dir = s3 >= .5 ? 1.0 : -1.0;
+        float bend = (s2 - .5) * .95;
+        p.x += bend * (p.y * p.y - .28);
+        float half_h = lerp(.72, .94, s3);
+        float along = saturate((p.y * dir + half_h) / (2.0 * half_h));
+        float env = sqrt(saturate(1.0 - Square(p.y / half_h)));
+        float half_w = lerp(.16, .34, along) * max(env, .08);
+        float wiggle = sin(p.y * 5.3 + s2 * 12.0) * .06 * focus;
+        boundary = max(abs(p.x + wiggle) - half_w, abs(p.y) - half_h);
+        float2 hot_pos = float2(p.x * 2.1, p.y - dir * .24);
+        hot_core = exp2(-dot(hot_pos, hot_pos) * lerp(3.4, 5.8, s2));
+    } else if (s1 < .56) {
+        p.x += (s2 - .5) * .45 * p.y;
+        float cut1 = dot(p, float2(.86, .51)) - lerp(.44, .74, s2);
+        float cut2 = dot(p, float2(-.68, .73)) - lerp(.46, .76, s3);
+        float cut3 = -p.y - lerp(.46, .72, frac(s2 * 3.7 + s3));
+        float cut4 = dot(p, float2(.34, -.94)) - lerp(.50, .78, frac(s1 * 11.0 + s2));
+        float base_poly = max(length(p) - .88, max(max(cut1, cut2), max(cut3, cut4)));
+        float notch_side = s3 >= .5 ? 1.0 : -1.0;
+        float notch_y = p.y - (s2 - .5) * .35;
+        float notch = (.22 + .14 * s2) - abs(p.x - notch_side * .56) - abs(notch_y) * .85;
+        boundary = max(base_poly, notch);
+        float fracture = abs(sin(dot(p, float2(3.7, 5.1)) + s2 * 7.0) +
+                             .40 * sin(dot(p, float2(-6.5, 3.2)) + s3 * 9.0));
+        float2 hot_pos = p - float2(notch_side * .18, (s2 - .5) * .32);
+        hot_core = exp2(-dot(hot_pos, hot_pos) * lerp(4.2, 7.2, s2)) *
+                   lerp(1.0, .55 + .45 * smoothstep(.10, .55, fracture), focus);
+    } else if (s1 < .80) {
+        p += float2(sin(p.y * 4.1 + s2 * 9.0), cos(p.x * 4.7 + s3 * 11.0)) * .11 * focus;
+        float c1 = dot(p, float2(.924, .382)) - lerp(.58, .82, s2);
+        float c2 = dot(p, float2(-.751, .660)) - lerp(.56, .80, s3);
+        float c3 = dot(p, float2(.280, -.960)) - lerp(.55, .82, frac(s2 + s3));
+        float c4 = -p.x - lerp(.52, .78, frac(s3 * 5.3));
+        boundary = max(length(p) - .90, max(max(c1, c2), max(c3, c4)));
+        float vein = 1.0 - smoothstep(0.0, .28, abs(sin(p.x * 4.4 + p.y * 2.9 + s2 * 6.2831853)));
+        float2 hot_pos = p - float2((s2 - .5) * .25, (s3 - .5) * .25);
+        float center_heat = exp2(-dot(hot_pos, hot_pos) * 3.8);
+        hot_core = saturate(center_heat * (.55 + .45 * vein) + vein * .32 * exp2(-dot(p, p) * 1.4));
+    } else {
+        p.x += sin(p.y * 2.7 + s2 * 6.2831853) * .24 + (s3 - .5) * .28 * p.y;
+        float rim_ripple = (sin(p.y * 6.3 + s3 * 10.0) * .08 + cos(p.x * 7.1 + s2 * 8.0) * .06) * focus;
+        float flake_rad = length(float2(p.x * 1.25, p.y * .92)) - (.78 + rim_ripple);
+        float bite = -dot(p, float2(.7071, .7071)) - lerp(.44, .68, s2);
+        boundary = max(flake_rad, bite);
+        float rim_dist = abs(boundary + .12);
+        float rim_bias = smoothstep(-.4, .6, p.y * (s3 >= .5 ? 1.0 : -1.0));
+        hot_core = saturate(exp2(-rim_dist * rim_dist * 18.0) * (.45 + .55 * rim_bias) +
+                            exp2(-dot(p, p) * 4.8) * .45);
+    }
+    float feather = lerp(.32, .10, focus);
+    float fragment = (1.0 - smoothstep(-feather, feather, boundary)) * exp2(-dot(p, p) * .60);
+    float blurred = exp2(-dot(position, position) * 1.45);
+    float front = smoothstep(-.35, .55, tumble_cos);
+    float edge_on = 1.0 - abs(tumble_cos);
+    float tilt_grad = saturate(.5 + .5 * (p.x * (tumble_cos >= 0.0 ? 1.0 : -1.0) * .9 + p.y * .35));
+    float crust_shade = lerp(.48, 1.15, front) * lerp(.82, 1.12, tilt_grad);
+    float edge_glow = edge_on * edge_on * (.45 + .55 * hot_core);
+    EmberSurface result;
+    result.coverage = lerp(blurred, fragment, focus);
+    result.face_shade = lerp(1.0, crust_shade, focus);
+    // Defocus merges the hot center into the fragment instead of retaining a sharp dot.
+    result.core = result.coverage * lerp(.45, saturate(hot_core * lerp(.52, 1.22, front) + edge_glow * .38), focus);
+    return result;
+}
+struct ParticleShapeResult {
+    float shape;
+    float halo;
+    float ember_core;
+    float surface_shade;
+    float3 custom_tex_rgb;
+    float visible;
+};
+ParticleShapeResult DefaultParticleShapeResult() {
+    ParticleShapeResult res;
+    res.shape = 1.0;
+    res.halo = 0.0;
+    res.ember_core = 0.0;
+    res.surface_shade = 1.0;
+    res.custom_tex_rgb = float3(1.0, 1.0, 1.0);
+    res.visible = 1.0;
+    return res;
+}
+ParticleShapeResult EvaluateParticleShape(ParticlePixel v, bool depth_guide, bool custom_image, bool matte_flake) {
+    ParticleShapeResult res = DefaultParticleShapeResult();
+
+    if (custom_image) {
+        float focus = depth_guide ? max(v.detail.x, .75) : v.detail.x;
+        float tile_hash = ParticleHash(v.metrics.w + 311.0);
+        float4 tex = ParticleCustomImageSample(v.shape, focus, tile_hash);
+        if (tex.a <= .0001) {
+            res.visible = 0.0;
+        } else {
+            res.shape = tex.a;
+            res.custom_tex_rgb = min(tex.rgb / max(tex.a, .0001), 1.0);
+        }
+    } else if (particle_shape != 4) {
+        float focus = v.detail.x;
+        float grain = v.detail.y;
+        float r2 = dot(v.shape, v.shape);
+        float r = sqrt(r2);
+        res.shape = exp2(-r2 * 1.45);
+
+        if (!particle_fleck && particle_shape == 5) {
+            float2 p = v.shape;
+            float2 l1 = p - float2(.35 + grain * .30, -.20);
+            float2 l2 = p + float2(.40, .25 + grain * .20);
+            float lobe_a = exp2(-dot(p, p) * 2.1);
+            float lobe_b = exp2(-dot(l1, l1) * 4.5);
+            float lobe_c = exp2(-dot(l2, l2) * 5.0);
+            float angle = r2 > 1e-8 ? atan2(p.y, p.x) : 0.0;
+            float edge_ripple = .86 + .14 * cos(angle * 6.0 + grain * 6.2831853);
+            float cluster = saturate(lobe_a * .75 + (lobe_b + lobe_c) * .42);
+            res.shape = lerp(res.shape, cluster * edge_ripple, .72);
+        }
+        if (particle_fleck) {
+            EmberSurface ember = EmberProfile(v.shape, v.ember_info.x, v.ember_info.y, focus);
+            res.shape = ember.coverage;
+            res.ember_core = ember.core;
+            res.surface_shade = ember.face_shade;
+        } else if (particle_shape == 2) {
+            // A thin petal flexes with its bank, a soft pigment wash follows the curved surface.
+            float2 p = v.shape;
+            float variation = frac(grain * 13.7);
+            float curl = frac(grain * 7.3);
+            float turn = v.detail.w;
+            p.y /= .86 + .24 * variation;
+            float along = saturate((p.y + .95) / 1.9);
+            float tip = 1.0 - along;
+            float bend = (curl - .5) * .65 * (p.y * p.y - .3) + (variation - .5) * .26 * p.y;
+            bend += turn * .26 * tip * tip;
+            float center = p.x + bend;
+            float envelope = sqrt(saturate(1.0 - Square((p.y + .08) / .98)));
+            float half_width = (.71 + grain * .20 - along * (.27 + variation * .20)) * envelope;
+            half_width *= 1.0 + (curl - .5) * .12 * p.y + turn * .06 * tip;
+            float notch = (.06 + curl * .10) * exp2(-Square((center + (variation - .5) * .16) / .22) * 2.0);
+            float boundary = max(abs(center) - half_width, max(-.93 + notch - p.y, p.y - .95));
+            float feather = max(.055 + .025 * curl, fwidth(boundary) * .85);
+            float coverage = 1.0 - smoothstep(-feather, feather, boundary);
+            float detail = smoothstep(.12, .8, focus);
+            res.shape = lerp(res.shape, coverage, detail);
+            float fold_axis = center - p.y * (.10 + variation * .15);
+            float fold = exp2(-Square(fold_axis / (.28 + curl * .18)));
+            float pigment = .77 + .15 * tip + .06 * variation;
+            float fold_shade = fold * (.06 + .06 * turn) - center * (.10 + .08 * turn);
+            res.surface_shade = lerp(1.0, saturate(pigment + fold_shade), detail);
+        } else if (particle_shape == 1) {
+            float angle = r2 > 1e-8 ? atan2(v.shape.y, v.shape.x) : 0.0;
+            float sides = lerp(5.0, 8.0, frac(grain * 7.3));
+            float poly = cos(angle * sides) * .11;
+            float cut = 1.0 - smoothstep(.78 + poly, 1.08 + poly, r);
+            res.shape = lerp(res.shape, res.shape * cut, saturate(focus * 1.15));
+        } else if (particle_shape == 3) {
+            float core = exp2(-r2 * 5.5);
+            float soft_halo = exp2(-r2 * 1.6);
+            res.shape = core * 1.3 + soft_halo * .14;
+            res.halo = .025 * exp2(-r2 * .75);
+        } else if (ParticleIsSymbol(particle_shape) && !particle_fleck) {
+            float2 material = ParticleSymbolMaterial(v.shape, depth_guide ? max(focus, .70) : focus,
+                                                       ParticleHash(v.metrics.w + 311.0));
+            res.shape = material.x;
+            res.halo = material.y;
+        }
+        if (particle_shape != 3 && !ParticleIsSymbol(particle_shape) && !particle_fleck && !matte_flake) {
+            float bokeh_amount = (1.0 - smoothstep(.30, .58, focus)) * saturate(particle_softness - .20);
+            float bokeh_disc = 1.0 - smoothstep(.82, 1.12, r);
+            float bokeh_rim = .88 + .25 * exp2(-Square((r - .80) / .18));
+            float bokeh_shape = bokeh_disc * bokeh_rim;
+            res.shape = lerp(res.shape, bokeh_shape, bokeh_amount * .72);
+        }
+    }
+    return res;
+}
+float ParticleEdgeFade(float2 local, bool no_fade) {
+    if (no_fade) return 1.0;
+    return smoothstep(0, 30, local.x) * smoothstep(0, 30, 1920 - local.x) *
+           smoothstep(0, 30, local.y) * smoothstep(0, 30, 1080 - local.y);
+}
+float ParticleBehindSubject(float plane) {
+    // At zero separation the back plane and subject coincide. Honor the selected layer order.
+    if (particle_behind_subject) return 1.0;
+    return smoothstep(spotlight_plane_scale - .02, spotlight_plane_scale + .02, plane);
+}
+float ParticleVisibility(float2 uv, float behind_subject) {
+    float visibility = lerp(1.0, 1.0 - SpotlightCoverage(uv), behind_subject);
+    if (particle_has_coverage) {
+        float2 coverage = particle_coverage.SampleLevel(linear_sampler, uv, 0.0).rg;
+        float blocked = lerp(coverage.r, coverage.g, behind_subject);
+        float protected_alpha = particle_has_protection ? particle_protection.SampleLevel(linear_sampler, uv, 0.0).r : 0.0;
+        // Protected coverage is applied at output, remove it here to avoid fading twice.
+        visibility = saturate((1.0 - blocked) / max(1.0 - protected_alpha, .00001));
+    }
+    return visibility;
+}
+float4 ShadeParticleSurface(ParticlePixel v, ParticleShapeResult s, int shape_id, bool fleck,
+                            bool custom_image, bool matte_flake, float emit_scattering,
+                            float body_scattering, float3 body_multiplier, bool need_both, out float coverage_alpha) {
+    coverage_alpha = 0.0;
+    bool do_body = need_both || particle_render_body;
+    bool do_emit = need_both || !particle_render_body;
+    if (s.visible <= 0.0) return float4(0.0, 0.0, 0.0, 0.0);
+    if (custom_image) {
+        float custom_focus = v.detail.x;
+        body_scattering = lerp(.62, 1.0, smoothstep(.05, .65, custom_focus));
+        emit_scattering = body_scattering;
+    }
+
+    float shape = s.shape;
+    float halo = s.halo;
+    float ember_core = s.ember_core;
+    float surface_shade = s.surface_shade;
+    float3 custom_tex_rgb = s.custom_tex_rgb;
+    float edge = ParticleEdgeFade(v.local, shape_id == 4 || custom_image);
+    float total_opacity = particle_opacity * v.detail.z;
+
+    float active_body = particle_body;
+    if (fleck && particle_ash) {
+        // Keep the Ember preset's cooling curve at its authored fill and let the slider reach both endpoints.
+        float ember_fill = .65;
+        float cooled_fill = max(ember_fill, (1.0 - v.heat) * .85);
+        active_body = particle_body <= ember_fill
+            ? cooled_fill * (particle_body / ember_fill)
+            : lerp(cooled_fill, 1.0, (particle_body - ember_fill) / (1.0 - ember_fill));
+        active_body *= .32 + .68 * v.detail.y * v.detail.y;
+    }
+
+    float body_base = (do_body && active_body > 0.0)
+        ? (shape * edge * total_opacity * body_scattering * active_body)
+        : 0.0;
+    float active_emission = particle_emission;
+    bool lit_active = spotlight_amount > 0.0 && light_opacity > 0.0 && particle_response > 0.0;
+    bool may_scatter = do_emit && lit_active && shape * edge * total_opacity * emit_scattering > 0.0 &&
+                       (!matte_flake || active_body < 1.0);
+    bool may_glow = do_emit && active_emission > 0.0 && v.metrics.z > 0.0 &&
+                    ((fleck ? (shape * .18 + ember_core * 4.0) : (shape + halo)) * edge * total_opacity * emit_scattering > 0.0);
+    if (body_base <= 0.0 && !may_scatter && !may_glow) return float4(0.0, 0.0, 0.0, 0.0);
+
+    float plane = v.metrics.x;
+    float2 uv = v.scene_uv;
+    float behind_subject = ParticleBehindSubject(plane);
+    float visibility = ParticleVisibility(uv, behind_subject);
+
+    bool need_light = spotlight_amount > 0.0 && light_opacity > 0.0 &&
+        (may_scatter || (body_base > 0.0 && (particle_response > 0.0 || particle_shadow_darkening > 0.0)));
+    float beam = 0.0;
+    float shade = 1.0;
+    float energy = 0.0;
+    float illumination = 0.0;
+    if (need_light) {
+        if (scene_light_type < .5 && light_pattern < .5) {
+            float radius = max(.01, spotlight_size);
+            float feather = max(.001, radius * spotlight_softness);
+            beam = 1.0 - smoothstep(radius - feather, radius + feather, SpotlightDistance(uv, plane));
+        } else {
+            beam = LightEnvelope(uv, plane);
+            if (light_pattern > .5) beam *= LightPattern(uv, plane);
+        }
+        if (behind_subject > 0.0) {
+            float2 crossing = spotlight_emitter + (SceneReferenceUV(uv, plane) - spotlight_emitter) * spotlight_plane_scale / plane;
+            float subject_shadow = scene_light_type > 1.5 ? DirectionalVisibility(uv, plane) :
+                1.0 - SpotlightCoverage(SceneViewUV(crossing, spotlight_plane_scale));
+            shade = lerp(1.0, subject_shadow, behind_subject);
+        }
+        float incident_light = light_pattern > .5 ? LeafSunLevel() : light_energy;
+        energy = incident_light * (scene_light_type < .5 ? ParticleFalloff(uv, plane) : 1.0);
+        illumination = beam * shade * particle_response * light_opacity * saturate(spotlight_amount);
+    }
+
+    float3 tint = ToLinear(particle_color.rgb);
+    if (custom_image) tint *= custom_tex_rgb;
+    if (!fleck && shape_id == 3) {
+        float3 warm_amber = ToLinear(float3(1.0, .42, .08));
+        tint = lerp(tint, warm_amber, v.detail.w);
+    }
+    if (!fleck && ParticleIsSymbol(shape_id)) tint *= lerp(1.0, .85, v.detail.w);
+
+    float body_alpha = 0.0;
+    float3 body_rgb = float3(0.0, 0.0, 0.0);
+    if (do_body) {
+        body_alpha = saturate(body_base * visibility);
+        if (!do_emit && body_alpha <= 0.0) return float4(0.0, 0.0, 0.0, 0.0);
+        if (body_alpha > 0.0) {
+            float3 body_tint = tint * surface_shade;
+            if (particle_ash) {
+                float3 charcoal = ToLinear(particle_end_color);
+                float heat = v.heat;
+                float3 hot_tint = fleck ? tint * .12 : tint;
+                body_tint = lerp(charcoal, hot_tint, heat * heat) * surface_shade;
+            }
+            float ambient = 1.0;
+            if (particle_shadow_darkening > 0.0 && spotlight_amount > 0.0 && light_opacity > 0.0) {
+                float light_reach = 1.0 - exp(-max(energy, 0.0) * 6.0);
+                float lit_zone = saturate(beam * shade * light_opacity * saturate(spotlight_amount) * light_reach);
+                float shadow_unlit = ToLinearChannel(1.0 - saturate(particle_shadow_darkening));
+                ambient = lerp(shadow_unlit, 1.0, lit_zone);
+            }
+            body_rgb = ParticleCorrection(body_tint * (ambient + spotlight_light_color * energy * illumination)) * body_multiplier * body_alpha;
+        }
+        if (!do_emit) return float4(body_rgb, body_alpha);
+    }
+
+    float amount = 0.0;
+    float3 color = float3(0.0, 0.0, 0.0);
+    float light_coverage = 0.0;
+    if (illumination > 0.0) {
+        amount = shape_id == 4
+            ? max(0.0, shape * edge * illumination * total_opacity * emit_scattering)
+            : saturate(shape * edge * illumination * total_opacity * emit_scattering * .42);
+        // Opaque flakes already receive surface light in body_rgb, only the translucent fraction scatters additively.
+        if (matte_flake) amount *= 1.0 - saturate(active_body);
+        if (amount > 0.0) {
+            color = spotlight_light_color * energy * tint;
+            float3 display = ToDisplay(max(color, 0.0));
+            light_coverage = saturate(max(display.r, max(display.g, display.b)));
+        }
+    }
+    float glow = 0.0;
+    float3 emission_tint = tint;
+    float glow_coverage = 0.0;
+    if (active_emission > 0.0) {
+        if (fleck) {
+            float heat = v.heat;
+            float core_fraction = ember_core / max(shape, .00001);
+            // Existing heat and opacity still own the lifecycle. Only the visible material changes.
+            float3 hot_tint = ToLinear(pow(max(particle_color.rgb, 0.0), float3(.45,.45,.45)));
+            emission_tint = lerp(tint, hot_tint, core_fraction * heat);
+            glow = (shape * .18 + ember_core * 4.0) * edge * total_opacity * emit_scattering * active_emission * v.metrics.z * .42;
+        } else {
+            glow = (shape + halo) * edge * total_opacity * emit_scattering * active_emission * v.metrics.z * .42;
+        }
+        float3 particle_display = (fleck || custom_image) ? ToDisplay(max(emission_tint, 0.0)) : particle_color.rgb;
+        glow_coverage = saturate(max(particle_display.r, max(particle_display.g, particle_display.b)) * glow);
+    }
+    if (!need_both && amount <= 0.0 && glow <= 0.0) return float4(0.0, 0.0, 0.0, 0.0);
+
+    float3 emitted = ParticleCorrection(color * amount + emission_tint * glow) * visibility;
+    float lit_coverage = saturate(amount * light_coverage);
+    float emit_alpha = lit_coverage * (particle_has_coverage ? visibility : 1.0)
+                     + glow_coverage * visibility * (1.0 - lit_coverage);
+    if (!need_both) return float4(emitted, emit_alpha);
+
+    coverage_alpha = saturate(body_alpha + emit_alpha * (1.0 - body_alpha));
+    // Body occludes the scene, while emitted light adds without darkening it.
+    return particle_render_body ? float4(body_rgb, body_alpha) : float4(emitted, emit_alpha);
+}
+bool ParticlePixelVisible(ParticlePixel v) {
+    return v.detail.z > 0.0 && v.local.x >= particle_crop.x && v.local.y >= particle_crop.y &&
+           v.local.x <= particle_crop.z && v.local.y <= particle_crop.w;
+}
+float4 ShadeParticle(ParticlePixel v, float emit_scattering, float body_scattering,
+                     float3 body_multiplier, bool need_both, out float coverage_alpha) {
+    coverage_alpha = 0.0;
+    bool visible = ParticlePixelVisible(v);
+    bool custom_image = !particle_fleck && ParticleIsCustomImage(particle_shape);
+    bool matte_flake = !particle_fleck && particle_shape == 2;
+    // Solid flakes retain a readable surface, defocus still spreads their coverage.
+    if (matte_flake) body_scattering = v.detail.x * (.8 + .2 * v.detail.y);
+    ParticleShapeResult s = EvaluateParticleShape(v, false, custom_image, matte_flake);
+    if (!visible) return float4(0.0, 0.0, 0.0, 0.0);
+    return ShadeParticleSurface(v, s, particle_shape, particle_fleck, custom_image, matte_flake,
+                                emit_scattering, body_scattering, body_multiplier, need_both, coverage_alpha);
+}
+// Symbols isolate preblurred material sampling from general shape and custom-image branches.
+float4 ShadeSymbol(ParticlePixel v, out float coverage_alpha) {
+    coverage_alpha = 0.0;
+    if (!ParticlePixelVisible(v)) return float4(0.0, 0.0, 0.0, 0.0);
+    float2 material = ParticleSymbolMaterial(v.shape, v.detail.x, ParticleHash(v.metrics.w + 311.0));
+    if (material.x <= 0.0 && material.y <= 0.0) return float4(0.0, 0.0, 0.0, 0.0);
+    ParticleShapeResult s = DefaultParticleShapeResult();
+    s.shape = material.x;
+    s.halo = material.y;
+    return ShadeParticleSurface(v, s, 6, false, false, false, v.metrics.y, v.metrics.y,
+                                float3(1.0, 1.0, 1.0), false, coverage_alpha);
+}
+// Rain uses its own streak or splash profile, avoiding unused symbol and image texture slots.
+float4 ShadeRainSurface(ParticlePixel v, float emit_scattering, float body_scattering,
+                        float3 body_multiplier, bool need_both, out float coverage_alpha) {
+    coverage_alpha = 0.0;
+    if (!ParticlePixelVisible(v)) return float4(0.0, 0.0, 0.0, 0.0);
+    ParticleShapeResult s = DefaultParticleShapeResult();
+    return ShadeParticleSurface(v, s, 4, false, false, false, emit_scattering, body_scattering,
+                                body_multiplier, need_both, coverage_alpha);
+}
+float4 ShadeParticleGuideSurface(ParticlePixel v, ParticleShapeResult s, bool custom_image,
+                                 float body_scattering, out float coverage_alpha) {
+    coverage_alpha = 0.0;
+    if (s.visible <= 0.0) return float4(0.0, 0.0, 0.0, 0.0);
+
+    float plane = v.metrics.x;
+    float2 uv = v.scene_uv;
+    float behind_subject = ParticleBehindSubject(plane);
+    float edge = ParticleEdgeFade(v.local, custom_image);
+    float total_opacity = particle_opacity * v.detail.z;
+    float visibility = ParticleVisibility(uv, behind_subject);
+
+    float rel = plane - spotlight_plane_scale;
+    float3 in_front = ToLinear(float3(1.0, .42, .08));
+    float3 at_plane = ToLinear(float3(.22, 1.0, .45));
+    float3 behind = ToLinear(float3(.86, .34, 1.0));
+    float3 zone = rel < 0.0 ? in_front : behind;
+    float band = smoothstep(.015, .040, abs(rel));
+    float3 guide_rgb = lerp(at_plane, zone, band);
+    float guide_shape = saturate(pow(saturate(s.shape), .65) * 1.15);
+    if (particle_shape == 4) {
+        guide_shape = saturate(body_scattering);
+    } else if (custom_image) {
+        guide_shape = saturate(s.shape);
+    } else if (ParticleIsSymbol(particle_shape) && !particle_fleck) {
+        guide_shape = smoothstep(.05, .35, s.shape);
+    }
+    float guide_alpha = saturate(guide_shape * edge * total_opacity * visibility);
+    coverage_alpha = guide_alpha;
+    return particle_render_body ? float4(guide_rgb * guide_alpha, guide_alpha) : float4(0.0, 0.0, 0.0, 0.0);
+}
+float4 ShadeParticleGuide(ParticlePixel v, float body_scattering, out float coverage_alpha) {
+    coverage_alpha = 0.0;
+    bool visible = ParticlePixelVisible(v);
+    bool custom_image = !particle_fleck && ParticleIsCustomImage(particle_shape);
+    bool matte_flake = !particle_fleck && particle_shape == 2;
+    ParticleShapeResult s = EvaluateParticleShape(v, true, custom_image, matte_flake);
+    if (!visible) return float4(0.0, 0.0, 0.0, 0.0);
+    return ShadeParticleGuideSurface(v, s, custom_image, body_scattering, coverage_alpha);
+}
+float4 ShadeRainGuideSurface(ParticlePixel v, float body_scattering, out float coverage_alpha) {
+    coverage_alpha = 0.0;
+    if (!ParticlePixelVisible(v)) return float4(0.0, 0.0, 0.0, 0.0);
+    ParticleShapeResult s = DefaultParticleShapeResult();
+    return ShadeParticleGuideSurface(v, s, false, body_scattering, coverage_alpha);
+}
+bool EmptyParticlePixel(float4 color) {
+    return color.r == 0.0 && color.g == 0.0 && color.b == 0.0 && color.a == 0.0;
+}
+float4 SymbolPS(ParticlePixel v) : TARGET {
+    float unused_coverage = 0.0;
+    return ParticleScreenContribution(ShadeSymbol(v, unused_coverage));
+}
+float4 TreatedSymbolPS(ParticlePixel v) : TARGET {
+    float unused_coverage = 0.0;
+    return FinalizeParticleColor(ShadeSymbol(v, unused_coverage), v.local, v.scene_uv);
+}
+float4 ParticlePS(ParticlePixel v) : TARGET {
+    float unused_coverage = 0.0;
+    return FinalizeParticleColor(ShadeParticle(v, v.metrics.y, v.metrics.y, float3(1.0, 1.0, 1.0), false, unused_coverage),
+                                 v.local, v.scene_uv);
+}
+float4 ParticleMaskPS(ParticlePixel v) : TARGET {
+    float coverage_alpha = 0.0;
+    ShadeParticle(v, v.metrics.y, v.metrics.y, float3(1.0, 1.0, 1.0), true, coverage_alpha);
+    return ParticleReactiveMask(coverage_alpha);
+}
+float4 ParticleGuidePS(ParticlePixel v) : TARGET {
+    float unused_coverage = 0.0;
+    return ParticleScreenContribution(ShadeParticleGuide(v, v.metrics.y, unused_coverage));
+}
+technique Symbols { pass { vertex_shader = ParticleVS(v); pixel_shader = SymbolPS(v); } }
+technique ColouredSymbols { pass { vertex_shader = ParticleVS(v); pixel_shader = TreatedSymbolPS(v); } }
+technique Particles { pass { vertex_shader = ParticleVS(v); pixel_shader = ParticlePS(v); } }
+technique ParticlesDepthGuide { pass { vertex_shader = ParticleVS(v); pixel_shader = ParticleGuidePS(v); } }
+technique ParticleReactiveMask { pass { vertex_shader = ParticleVS(v); pixel_shader = ParticleMaskPS(v); } }
+
+uniform float particle_rain_length;
+uniform float particle_rain_sheen;
+uniform float particle_rain_shimmer = 1.0;
+uniform float particle_rain_shape_variation;
+float RainExposure(ParticleState p) {
+    float variation = lerp(1.0, .4 + 1.2 * p.start.y, particle_rain_shape_variation);
+    return (particle_rain_length / 600.0) * variation * .5;
+}
+struct RainPixel {
+    float4 pos : POSITION;
+    float2 shape : TEXCOORD0;
+    float2 local : TEXCOORD1;
+    float2 scene_uv : TEXCOORD2;
+    float3 metrics : TEXCOORD3;
+    float4 detail : TEXCOORD4;
+    float4 streak : TEXCOORD5;
+};
+RainPixel RainVS(ParticleVertex v) {
+    ParticleState p = ParticleAt(v);
+    float2 streak = p.velocity * RainExposure(p) * particle_motion_speed;
+    float streak_length = length(streak);
+    float2 axis = streak_length > .001 ? streak / streak_length : float2(0.0, 1.0);
+    float2 side = float2(axis.y, -axis.x);
+    float focus = saturate(p.grain_radius * p.grain_radius / max(p.radius * p.radius, .00001));
+    float pad = lerp(1.35, 1.20, 1.0 - focus);
+    float2 offset = float2(v.pos.x * p.radius * pad, v.pos.y * (streak_length + p.radius * pad));
+    float2 local = p.center + side * offset.x + axis * offset.y;
+    float4 position = mul(float4(local, 0, 1), particle_transform);
+    bool culled = p.opacity <= 0.0 || ParticleOutsideCrop(p.center, streak_length + p.radius * pad * 1.45);
+    RainPixel result;
+    result.pos = culled ? float4(0.0, 0.0, 0.0, 1.0) : mul(position, ViewProj);
+    result.shape = offset / max(p.radius, .00001);
+    result.local = local;
+    result.scene_uv = position.xy / spotlight_canvas;
+    // Blur spreads coverage in both directions, not just across the streak.
+    float scattering = focus * p.radius / max(p.radius, streak_length * .12) * p.variation;
+    result.metrics = float3(p.plane, scattering, p.pulse);
+    result.detail = float4(focus, p.grain, p.opacity, p.tint_mix);
+    result.streak = float4(v.id_heat.x, streak_length / max(p.radius, .00001), p.start.y, v.id_heat.y);
+    return result;
+}
+float3 RainProfile(RainPixel v) {
+    float across = v.shape.x;
+    float along = v.shape.y;
+    float focus = v.detail.x;
+    float grain = v.detail.y;
+    float streak = v.streak.y;
+    float variation = particle_rain_shape_variation * focus;
+    float aspect = lerp(1.0, .65 + .65 * v.streak.z, variation);
+    float end = max(abs(along) - streak, 0.0) / aspect;
+    float bound = lerp(1.35, 1.20, 1.0 - focus);
+    float dist = sqrt(across * across + end * end);
+    float edge_fade = 1.0 - smoothstep(bound * .75, bound, dist);
+    float sharp_profile = exp2(-2.0 * (across * across + end * end)) * edge_fade;
+    // Keep broad defocus and uneven reflections, with only a faint lens-edge highlight.
+    float bokeh_profile = (1.0 - smoothstep(.80, 1.18, dist)) * (.85 + .10 * exp2(-Square((dist - .84) / .20)));
+    float profile = lerp(bokeh_profile, sharp_profile, smoothstep(.15, .85, focus));
+    float side = lerp(-.40, .40, step(.5, grain));
+    float highlight = exp2(-16.0 * (across - side) * (across - side));
+    float glint_position = streak * lerp(-.5, .5, v.streak.z);
+    float glint_distance = (along - glint_position) / max(1.5, streak * .32);
+    float length_variation = .25 + .75 * exp2(-2.0 * glint_distance * glint_distance);
+    float glint = profile * lerp(.18, highlight * length_variation, focus);
+    return float3(profile, glint, end);
+}
+float3 RainWaterSheen(RainPixel v, float3 profile) {
+    float3 water_sheen = float3(1.0, 1.0, 1.0);
+    if (particle_body > 0.0 && particle_rain_sheen > 0.0) {
+        // Scene colour suggests reflected surroundings, it does not refract the background.
+        float2 offset = float2(v.shape.x * .006, -.012);
+        float4 nearby = image.SampleLevel(linear_sampler, v.scene_uv + offset, 0.0);
+        float shine = profile.y / max(profile.x, .001);
+        float3 water = .04 + nearby.rgb * nearby.a * .28 + shine * (.42 + nearby.rgb * .75);
+        water_sheen = lerp(float3(1.0, 1.0, 1.0), water, particle_rain_sheen);
+    }
+    return water_sheen;
+}
+ParticlePixel MakeRainParticlePixel(RainPixel v) {
+    ParticlePixel p;
+    p.pos = v.pos;
+    p.shape = float2(0.0, 0.0);
+    p.local = v.local;
+    p.scene_uv = v.scene_uv;
+    p.metrics = float4(v.metrics.x, 1.0, v.metrics.z, v.streak.x);
+    p.detail = float4(v.detail.x, v.detail.y, v.detail.z, v.detail.w);
+    p.heat = v.streak.w;
+    p.ember_info = float4(0.0, 0.0, -1.0, -1.0);
+    return p;
+}
+float RainContactSurfaceFade(float2 scene_uv, float plane) {
+    if (!spotlight_has_subject || particle_rain_splashes <= 0.0) return 1.0;
+    float behind_subject = ParticleBehindSubject(plane);
+    return 1.0 - SpotlightCoverage(scene_uv) * RainContactDepth(plane) * (1.0 - behind_subject);
+}
+float4 ShadeRainCore(RainPixel v, bool use_sheen, bool need_both, out float coverage_alpha) {
+    coverage_alpha = 0.0;
+    if (v.detail.z <= 0.0 || v.local.x < particle_crop.x || v.local.y < particle_crop.y ||
+        v.local.x > particle_crop.z || v.local.y > particle_crop.w) return float4(0,0,0,0);
+
+    float plane = v.metrics.x;
+    float scattering = v.metrics.y;
+
+    float3 profile = RainProfile(v);
+    float do_body = (need_both || particle_render_body) ? 1.0 : 0.0;
+    float do_emit = (need_both || !particle_render_body) ? 1.0 : 0.0;
+
+    float3 water_sheen = float3(1.0, 1.0, 1.0);
+    if (use_sheen && do_body > 0.0)
+        water_sheen = RainWaterSheen(v, profile);
+
+    float emit_scattering = 0.0;
+    if (do_emit > 0.0) {
+        float2 metric = float2(spotlight_canvas.x / spotlight_canvas.y, 1.0);
+        float2 toward_light = (spotlight_emitter - SceneReferenceUV(v.scene_uv, plane)) * metric;
+        float3 light_direction = normalize(float3(toward_light, spotlight_height * plane));
+        float3 normal = normalize(float3(v.shape.x * 1.5, profile.z * .25, 1.0));
+        float3 half_direction = normalize(light_direction + float3(0.0, 0.0, 1.0));
+        float reflection = pow(saturate(dot(normal, half_direction)), 18.0);
+
+        // Stretch one uneven reflection along each trail instead of repeating fixed-size beads.
+        float along_streak = v.shape.y / max(v.streak.y + 1.0, 1.0);
+        float shimmer_phase = v.streak.x * 3.7 + v.detail.y * 19.3 + particle_time * (8.0 + 9.0 * v.detail.y)
+                            + along_streak * (1.0 + v.detail.y);
+        float shimmer_wave = .5 + .5 * sin(shimmer_phase);
+        float shimmer = lerp(1.0, .45 + 1.45 * shimmer_wave * shimmer_wave, particle_rain_shimmer);
+        emit_scattering = scattering * (profile.x * .14 + profile.y * shimmer * (1.1 + 2.6 * reflection));
+    }
+    float body_scattering = scattering * profile.x;
+
+    float4 result = ShadeRainSurface(MakeRainParticlePixel(v), emit_scattering, body_scattering, water_sheen, need_both, coverage_alpha);
+    float fade = RainContactSurfaceFade(v.scene_uv, plane);
+    coverage_alpha *= fade;
+    return result * fade;
+}
+float4 ShadeRainGuide(RainPixel v, out float coverage_alpha) {
+    float3 profile = RainProfile(v);
+    float body_scattering = saturate(pow(saturate(profile.x), .65) * max(.85, v.metrics.y * 2.5));
+    float4 result = ShadeRainGuideSurface(MakeRainParticlePixel(v), body_scattering, coverage_alpha);
+    float fade = RainContactSurfaceFade(v.scene_uv, v.metrics.x);
+    coverage_alpha *= fade;
+    return result * fade;
+}
+float4 RainPS(RainPixel v) : TARGET {
+    float unused_coverage = 0.0;
+    return FinalizeParticleColor(ShadeRainCore(v, true, false, unused_coverage), v.local, v.scene_uv);
+}
+float4 RainMaskPS(RainPixel v) : TARGET {
+    float coverage_alpha = 0.0;
+    ShadeRainCore(v, false, true, coverage_alpha);
+    return ParticleReactiveMask(coverage_alpha);
+}
+float4 RainGuidePS(RainPixel v) : TARGET {
+    float unused_coverage = 0.0;
+    return ParticleScreenContribution(ShadeRainGuide(v, unused_coverage));
+}
+technique Rain { pass { vertex_shader = RainVS(v); pixel_shader = RainPS(v); } }
+technique RainDepthGuide { pass { vertex_shader = RainVS(v); pixel_shader = RainGuidePS(v); } }
+technique RainReactiveMask { pass { vertex_shader = RainVS(v); pixel_shader = RainMaskPS(v); } }
+
+struct ParticleLightPixel {
+    float4 pos : POSITION;
+    float2 offset : TEXCOORD0;
+    float depth : TEXCOORD1;
+    float energy : TEXCOORD2;
+    float2 id_mix : TEXCOORD3;
+    float4 colour_uv : TEXCOORD4;
+    float plane : TEXCOORD5;
+};
+ParticleLightPixel ParticleLightVS(ParticleVertex v) {
+    ParticleState p = ParticleAt(v);
+    float scale = ParticleTransformScale();
+    float range = particle_light_range * scale;
+    float gap = particle_receiver_plane - p.plane;
+    float depth;
+    float depth_weight;
+    if (particle_cast_light_depth == 1) {
+        depth = .12;
+        depth_weight = 1.0;
+    } else {
+        depth = clamp(abs(gap) * .95, 0.0, .65);
+        float behind_wrap = smoothstep(-.10, .02, gap);
+        depth_weight = behind_wrap / (1.0 + gap * gap * 14.0);
+    }
+    float d2 = depth * depth;
+    float max_spread = sqrt(max(0.0, 1.0 - d2));
+    float4 center = mul(float4(p.center, 0, 1), particle_transform);
+    // Leave room for full-strength lights even in a narrow crop.
+    float2 fade = max(float2(.001,.001), min(float2(particle_light_range, particle_light_range),
+                                            (particle_crop.zw - particle_crop.xy) * .5));
+    float edge = smoothstep(particle_crop.x, particle_crop.x + fade.x, p.center.x) *
+                 (1.0 - smoothstep(particle_crop.z - fade.x, particle_crop.z, p.center.x)) *
+                 smoothstep(particle_crop.y, particle_crop.y + fade.y, p.center.y) *
+                 (1.0 - smoothstep(particle_crop.w - fade.y, particle_crop.w, p.center.y));
+    float active_emission = particle_emission;
+    float energy = particle_cast_light * active_emission * particle_opacity * p.opacity * p.pulse * p.variation * edge * depth_weight;
+    // Every shape emits according to physical grain area. Defocus does not create extra energy.
+    float reference_radius = particle_fleck ? 2.4 : 2.6;
+    float area = p.grain_radius * p.grain_radius / (reference_radius * reference_radius);
+    energy *= 4.0 * area / (3.0 + area);
+    float peak = energy * (1.0 - d2) * (1.0 - d2) / (1.0 + 25.0 * d2);
+    float tight_spread = min(max_spread, sqrt(max(0.0, (energy * 160.0 - 1.0) * .04 - d2)));
+    bool culled = peak <= .006 || tight_spread <= .01;
+    float2 offset = v.pos.xy * tight_spread;
+    float4 position = center + float4(offset * range, 0, 0);
+    ParticleLightPixel result;
+    result.pos = culled ? float4(0.0, 0.0, 0.0, 1.0) : mul(position, ViewProj);
+    result.offset = offset;
+    result.depth = depth;
+    result.id_mix = float2(v.id_heat.x, particle_fleck ? (1.0 - v.id_heat.y) : p.tint_mix);
+    result.colour_uv = float4(p.center / float2(1920,1080), center.xy / spotlight_canvas);
+    result.energy = energy;
+    result.plane = p.plane;
+    return result;
+}
+float4 ParticleLightPS(ParticleLightPixel v) : TARGET {
+    if (particle_light_group_clip) {
+        float2 center = v.colour_uv.zw;
+        if (center.x < 0.0 || center.x > 1.0 || center.y < 0.0 || center.y > 1.0 ||
+            particle_coverage.SampleLevel(linear_sampler, center, 0.0).b > .5)
+            return float4(0,0,0,0);
+    }
+    if (particle_empty_image_tiles > 0.0) {
+        float tile = ParticleImageTile(ParticleHash(v.id_mix.x + 311.0));
+        if (fmod(floor(particle_empty_image_tiles / exp2(tile)), 2.0) > .5) return float4(0,0,0,0);
+    }
+    float distance2 = dot(v.offset, v.offset) + v.depth * v.depth;
+    float edge = saturate(1.0 - distance2);
+    float falloff = edge * edge / (1.0 + distance2 * 25.0);
+    float incidence = sqrt((v.depth * v.depth + .0225) / (distance2 + .0225));
+    float3 tint = ToLinear(particle_color.rgb);
+    if (particle_fleck) {
+        float3 hot_tint = ToLinear(pow(max(particle_color.rgb, 0.0), float3(.45,.45,.45)));
+        tint = lerp(tint, hot_tint, (1.0 - v.id_mix.y) * .65);
+    }
+    if (!particle_fleck && particle_shape == 3) {
+        tint = lerp(tint, ToLinear(float3(1.0, .42, .08)), v.id_mix.y);
+    }
+    float3 color = ParticleColour(ParticleCorrection(tint), v.colour_uv.xy, v.colour_uv.zw);
+    return float4(color * v.energy * falloff * incidence, 0);
+}
+technique ParticleLight { pass { vertex_shader = ParticleLightVS(v); pixel_shader = ParticleLightPS(v); } }
+
+float3 ParticleLightGain(float2 uv) {
+    // Clamp to each half's edge texels so filtering cannot mix the two surfaces.
+    float2 field_uv = clamp(uv, particle_light_texel * .5, 1.0 - particle_light_texel * .5);
+    float3 subject_light = particle_lighting.SampleLevel(linear_sampler, float2(field_uv.x, field_uv.y * .5), 0.0).rgb;
+    float3 background_light = particle_lighting.SampleLevel(linear_sampler, float2(field_uv.x, field_uv.y * .5 + .5), 0.0).rgb;
+    float3 received = lerp(background_light, subject_light, SpotlightCoverage(uv)) * SpotlightReceive(uv);
+    return 1.0 + 4.0 * (1.0 - exp(-received * .25));
+}
+
+uniform int particle_material_blend = 0;
+uniform bool particle_material_only = false;
+uniform bool particle_apply_lighting = true;
+
+float3 BlendParticleMaterial(float3 backdrop, float3 material) {
+    float3 base = ToDisplay(backdrop);
+    float3 source = ToDisplay(material);
+    float3 blended = 1.0 - (1.0 - base) * (1.0 - source);
+    if (particle_material_blend == 2) {
+        float3 dark = 2.0 * base * source;
+        float3 light = 1.0 - 2.0 * (1.0 - base) * (1.0 - source);
+        blended = lerp(dark, light, step(.5, base));
+    }
+    return ToLinear(blended);
+}
+
+float3 ParticleMaterialRadiance(float3 surface, float base_alpha, float protected_alpha, float4 body) {
+    float3 radiance = body.rgb * particle_exposure * (1.0 - protected_alpha);
+    if (particle_material_blend != 0 && body.a > 0.0) {
+        float3 material = body.rgb * particle_exposure / max(body.a, .000001);
+        float3 blended = BlendParticleMaterial(surface, material);
+        radiance += (blended - material) * saturate(body.a) * max(base_alpha - protected_alpha, 0.0);
+    }
+    return radiance;
+}
+
+float4 CompositeParticles(Vertex v) : TARGET {
+    float4 base = image.SampleLevel(linear_sampler, v.uv, 0.0);
+    float4 particles = (particle_material_only || !particle_has_emission)
+        ? float4(0,0,0,0) : particle_field.SampleLevel(linear_sampler, v.uv, 0.0);
+    float4 body = particle_has_body ? particle_body_field.SampleLevel(linear_sampler, v.uv, 0.0) : float4(0,0,0,0);
+    float body_alpha = saturate(body.a);
+    float particle_alpha = body_alpha + particles.a * (1.0 - body_alpha);
+    float alpha = base.a + particle_alpha * (1.0 - base.a);
+    float protected_alpha = particle_has_protection ? particle_protection.SampleLevel(linear_sampler, v.uv, 0.0).r : 0.0;
+    float3 surface = base.rgb;
+    if (particle_apply_lighting && particle_has_lighting) surface *= ParticleLightGain(v.uv);
+    float3 color = surface * max(base.a - protected_alpha, 0.0) * (1.0 - body_alpha);
+    color += ParticleMaterialRadiance(surface, base.a, protected_alpha, body);
+    if (!particle_material_only && particle_has_emission) {
+        // Only the material participates in artistic blending. Emission remains additive.
+        color += particles.rgb * particle_exposure * (1.0 - protected_alpha);
+    }
+    return float4(color / max(alpha - protected_alpha, .000001), alpha);
+}
+technique CompositeParticles { pass { vertex_shader = VS(v); pixel_shader = CompositeParticles(v); } }
+
+uniform bool particle_has_material_exclusion = false;
+uniform texture2d particle_material_exclusion;
+float4 ParticleMaterialExclusion(Vertex v) : TARGET {
+    float4 base = image.SampleLevel(linear_sampler, v.uv, 0.0);
+    float4 body = particle_body_field.SampleLevel(linear_sampler, v.uv, 0.0);
+    float protected_alpha = particle_has_protection ? particle_protection.SampleLevel(linear_sampler, v.uv, 0.0).r : 0.0;
+    float3 surface = base.rgb;
+    if (particle_apply_lighting && particle_has_lighting) surface *= ParticleLightGain(v.uv);
+    float4 mask = source_screen_mask.SampleLevel(linear_sampler, v.uv, 0.0);
+    float3 excluded = particle_has_material_exclusion
+        ? particle_material_exclusion.SampleLevel(linear_sampler, v.uv, 0.0).rgb
+        : surface * max(base.a - protected_alpha, 0.0) * saturate(mask.g / max(mask.a, .00001));
+    // Attribute the blended colour, not the unblended atlas, to the material's owner.
+    excluded *= 1.0 - saturate(body.a);
+    excluded += ParticleMaterialRadiance(surface, base.a, protected_alpha, body) * (1.0 - particle_screen_contribution);
+    return float4(excluded, 0);
+}
+technique ParticleMaterialExclusion { pass { vertex_shader = VS(v); pixel_shader = ParticleMaterialExclusion(v); } }
+
+uniform float particle_selected_reactive = 0;
+float4 ProtectedParticleReactive(float4 layer, float2 uv) {
+    if (particle_selected_reactive > 0 && layer.a > .000001) {
+        float3 color = BoundedReactiveAt(layer.rgb / layer.a, uv,
+                                        particle_selected_reactive, particle_selected_reactive);
+        layer.rgb = color * layer.a;
+    }
+    return layer;
+}
+
+uniform texture2d particle_spill;
+uniform float particle_spill_amount = 0;
+float4 ProtectedParticleComposite(Vertex v) : TARGET {
+    float4 base = image.SampleLevel(linear_sampler, v.uv, 0.0);
+    float4 body = particle_body_field.SampleLevel(linear_sampler, v.uv, 0.0);
+    float4 emission = particle_field.SampleLevel(linear_sampler, v.uv, 0.0);
+    body = ProtectedParticleReactive(body, v.uv);
+    emission = ProtectedParticleReactive(emission, v.uv);
+    float coverage = saturate(body.a + emission.a * (1.0 - body.a));
+    float alpha = base.a + coverage * (1.0 - base.a);
+    if (alpha <= .000001) return float4(0,0,0,alpha);
+    float3 surface = ToLinear(base.rgb / max(base.a, .000001));
+    float3 color = surface * base.a * (1.0 - body.a);
+    float3 material = body.rgb;
+    if (particle_material_blend != 0 && body.a > .000001) {
+        float3 blended = BlendParticleMaterial(surface, body.rgb / body.a);
+        material += (blended * body.a - body.rgb) * base.a;
+    }
+    color += material + emission.rgb;
+    color += max(particle_spill.SampleLevel(linear_sampler, v.uv, 0.0).rgb, 0.0)
+             * particle_spill_amount * coverage;
+    return float4(saturate(ToDisplay(color / alpha)) * alpha, alpha);
+}
+technique ProtectedParticleComposite { pass { vertex_shader = VS(v); pixel_shader = ProtectedParticleComposite(v); } }
+
+uniform bool subject_field_input_linear = false;
+uniform float2 subject_field_texel = {.00625, .01111111};
+
+float SubjectFieldLumaAt(float2 uv, out float cov) {
+    float4 s = image.SampleLevel(linear_sampler, uv, 0.0);
+    float3 rgb = subject_field_input_linear ? ToDisplay(max(s.rgb, 0.0)) : saturate(s.rgb);
+    cov = SpotlightCoverage(uv);
+    return dot(rgb, float3(.2126, .7152, .0722)) * cov;
+}
+float4 SubjectFieldSamplePS(Vertex v) : TARGET {
+    float2 d = subject_field_texel * .25;
+    float c0, c1, c2, c3;
+    float l0 = SubjectFieldLumaAt(v.uv + float2(-d.x, -d.y), c0);
+    float l1 = SubjectFieldLumaAt(v.uv + float2( d.x, -d.y), c1);
+    float l2 = SubjectFieldLumaAt(v.uv + float2(-d.x,  d.y), c2);
+    float l3 = SubjectFieldLumaAt(v.uv + float2( d.x,  d.y), c3);
+    float luma = .25 * (l0 + l1 + l2 + l3);
+    float cov = .25 * (c0 + c1 + c2 + c3);
+    return float4(luma, cov, max(max(c0, c1), max(c2, c3)), 1.0);
+}
+technique SubjectFieldSample { pass { vertex_shader = VS(v); pixel_shader = SubjectFieldSamplePS(v); } }

@@ -134,7 +134,8 @@ float4 ShadowFieldCapture(ShadowFieldVertex v) : TARGET {
 float4 ShadowFieldBlur(ShadowFieldVertex v) : TARGET {
     float3 sum=float3(0.0,0.0,0.0);
     float weight=0.0;
-    for(int i=-32;i<=32;++i) {
+    int radius=min(32,max(1,int(ceil(shadow_blur_sigma*3.0))));
+    for(int i=-radius;i<=radius;++i) {
         float w=exp2(-0.72134752*i*i/(shadow_blur_sigma*shadow_blur_sigma));
         float2 uv=v.uv+float(i)*shadow_blur_step;
         // A shadow beyond the canvas must not be clamped into a dark border.
@@ -210,20 +211,24 @@ uniform float3 leaf_tint={.27,.52,.22};
 float2 LeafCoordinates(float2 p) {
     return p*(.35*.55)/max(.01,spotlight_size*2)*float2(.5625,1)+.5;
 }
+float2 LeafSampleUV(float2 p) {
+    return (LeafCoordinates(p)-leaf_window.xy)/leaf_window.zw;
+}
+// Keep fine-only sampling separate, OBS assigns slots before unused textures are removed.
+float LeavesTransmission(float2 p) {
+    float4 transmission=1-leaf_canopy.SampleLevel(leaf_sampler,LeafSampleUV(p),0);
+    return transmission.r*transmission.g*transmission.b*transmission.a;
+}
 float2 LeafLightField(float2 p) {
-    float2 q=(LeafCoordinates(p)-leaf_window.xy)/leaf_window.zw;
+    float2 q=LeafSampleUV(p);
     float4 near=1-leaf_canopy.SampleLevel(leaf_sampler,q,0);
     float4 broad=1-leaf_canopy_soft.SampleLevel(leaf_sampler,q,0);
     return float2(near.r*near.g*near.b*near.a,broad.r*broad.g*broad.b*broad.a);
 }
-float LeavesTransmission(float2 p) { return LeafLightField(p).x; }
 float LightPattern(float2 uv,float plane) {
     if(light_pattern<.5 || pattern_amount<=0.0)return 1.0;
     float2 p=PatternCoordinates(uv,plane);
     return lerp(1.0,LeavesTransmission(p),pattern_amount);
-}
-float SurfacePattern(float2 uv) {
-    return LightPattern(uv,lerp(1.0,spotlight_plane_scale,SpotlightCoverage(uv)));
 }
 float WashEnvelope(float2 uv,float plane) {
     uv=SceneReferenceUV(uv,plane);
@@ -232,19 +237,23 @@ float WashEnvelope(float2 uv,float plane) {
     float illumination = GBWashRadialField(d,spotlight_size*2.0).x;
     return illumination*illumination;
 }
-float LightEnvelope(float2 uv,float plane) {
+float LightEnvelopeWithPattern(float2 uv,float plane,float2 pattern_coords,bool has_pattern_coords) {
     float envelope;
     if(scene_light_type>1.5)envelope=DirectionalEnvelope(uv,plane);
     else if(scene_light_type>.5)envelope=WashEnvelope(uv,plane);
     else envelope=SpotlightDisk(SpotlightDistance(uv,plane),spotlight_size,max(.001,spotlight_size*spotlight_softness*.16));
-    if(light_pattern>.5) {
+    if(light_pattern>.5 && leaf_bottom_fade>0.0) {
         // Light-local fade, shared by surfaces and atmospheric rays. Source
         // movement/rotation turns it, Leaf Size does not change its height.
-        float2 local=PatternCoordinates(uv,plane)*max(.04,pattern_size*.55);
+        float2 pc=has_pattern_coords ? pattern_coords : PatternCoordinates(uv,plane);
+        float2 local=pc*max(.04,pattern_size*.55);
         float height=saturate(.5+local.y/max(.01,spotlight_size*2.0));
         envelope*=1.0-leaf_bottom_fade*smoothstep(.1,1.0,height);
     }
     return envelope;
+}
+float LightEnvelope(float2 uv,float plane) {
+    return LightEnvelopeWithPattern(uv,plane,float2(0.0,0.0),false);
 }
 float LeafLuminance(float3 c) { return max(.0001,dot(c,float3(.2126,.7152,.0722))); }
 float3 LeafHue(float3 c,float level) { return c*level/LeafLuminance(c); }
@@ -252,7 +261,14 @@ float LeafSunLevel() {
     return scene_light_type>.5 && scene_light_type<1.5
         ? 1.0+light_energy*2.0 : exp2(spotlight_brightness);
 }
-float3 ApplyLeaves(float3 rgb,float2 uv) {
+float3 LeafSurfaceColor(float3 light, float edge, float bounce) {
+    light = lerp(light, LeafHue(spotlight_edge_color, LeafLuminance(light)), edge);
+    return lerp(light, LeafHue(leaf_tint, LeafLuminance(light)), bounce);
+}
+float3 ApplyLeavesCore(float3 rgb,float2 uv,out float3 shadow_shaded,out float shadow_coverage,out float shadow_weight) {
+    shadow_shaded = float3(0.0,0.0,0.0);
+    shadow_coverage = 0.0;
+    shadow_weight = 0.0;
     float amount=saturate(spotlight_amount*spotlight_surface*pattern_amount)*SpotlightReceive(uv);
     if(amount<=0.0)return rgb;
     float fg=SpotlightCoverage(uv);
@@ -260,8 +276,14 @@ float3 ApplyLeaves(float3 rgb,float2 uv) {
     float2 p=PatternCoordinates(uv,plane);
     float2 field=LeafLightField(p);
     float f=field.x;
-    float blocked=scene_light_type>1.5 ? 1.0-DirectionalVisibility(uv,1.0) : SpotlightCoverage(SpotlightShadowProjection(uv));
-    f*=1.0-blocked*saturate(spotlight_shadow)*(1.0-fg);
+    float blocked=0.0;
+#ifdef _D3D11
+    [branch]
+#endif
+    if (spotlight_shadow > 0.0 && fg < 0.999) {
+        blocked=scene_light_type>1.5 ? 1.0-DirectionalVisibility(uv,1.0) : SpotlightCoverage(SpotlightShadowProjection(uv));
+        f*=1.0-blocked*saturate(spotlight_shadow)*(1.0-fg);
+    }
     float level=LeafSunLevel();
     float3 shade=LeafHue(leaf_shadow_color,leaf_shadow_level);
     float3 sun=LeafHue(spotlight_light_color,level);
@@ -273,27 +295,84 @@ float3 ApplyLeaves(float3 rgb,float2 uv) {
     // The colour transition preserves luminance and never outlines every leaf.
     float partial=saturate(4*soft*(1-soft));
     float edge=partial*leaf_edge_amount*.55;
-    float3 tinted=lerp(light,LeafHue(spotlight_edge_color,LeafLuminance(light)),edge);
     float bounce=saturate((soft-f)*3)*leaf_variation*.32;
-    light=lerp(tinted,LeafHue(leaf_tint,LeafLuminance(tinted)),bounce);
+    light=LeafSurfaceColor(light,edge,bounce);
     // Multiply illumination without replacing receiver hue, alpha is untouched.
-    return lerp(rgb,rgb*light,amount*LightEnvelope(uv,plane));
+    float envelope = LightEnvelopeWithPattern(uv,plane,p,true);
+    shadow_shaded = rgb * LeafSurfaceColor(shade*(1.0-f),edge,bounce);
+    shadow_coverage = blocked * saturate(spotlight_shadow) * (1.0-fg);
+    shadow_weight = amount * envelope;
+    return lerp(rgb,rgb*light,shadow_weight);
 }
-float3 ApplyDirectional(float3 rgb,float2 uv) {
+float3 ApplyLeavesSimple(float3 rgb,float2 uv) {
+    float3 shadow_shaded;
+    float shadow_coverage, shadow_weight;
+    return ApplyLeavesCore(rgb,uv,shadow_shaded,shadow_coverage,shadow_weight);
+}
+float3 ApplyLeaves(float3 rgb,float2 uv) {
+    float3 shadow_shaded;
+    float shadow_coverage, shadow_weight;
+    float3 result = ApplyLeavesCore(rgb,uv,shadow_shaded,shadow_coverage,shadow_weight);
+#ifdef _D3D11
+    [branch]
+#endif
+    if (shadow_source_color > 0.0)
+        result += (SourceShadowColor(shadow_shaded, shadow_coverage) - shadow_shaded) * shadow_weight;
+    return result;
+}
+float3 ApplyDirectionalCore(float3 rgb,float2 uv,out float dir_coverage,out float dir_amount) {
     float fg=SpotlightCoverage(uv);
     float plane=lerp(1.0,spotlight_plane_scale,fg);
-    float beam=DirectionalEnvelope(uv,plane)*SurfacePattern(uv);
+    float beam=DirectionalEnvelope(uv,plane);
     float visibility=lerp(1.0,DirectionalVisibility(uv,1.0),saturate(spotlight_shadow*shadow_follow)*(1.0-fg));
     float3 gain=1.0+(exp2(spotlight_brightness)-1.0)*spotlight_light_color*beam*visibility;
-    return lerp(rgb,rgb*gain,saturate(spotlight_amount*spotlight_surface)*SpotlightReceive(uv));
+    dir_amount = saturate(spotlight_amount*spotlight_surface)*SpotlightReceive(uv);
+    dir_coverage = (1.0-visibility)*beam;
+    return lerp(rgb,rgb*gain,dir_amount);
 }
-float3 ApplySpotlight(float3 linear_rgb, float2 uv) {
-    if(scene_light_type>1.5)return ApplyDirectional(linear_rgb,uv);
-    if(scene_light_type>.5)return linear_rgb; // Wash is evaluated in its own stage.
-
+float3 ApplyDirectional(float3 rgb,float2 uv) {
+    float dir_coverage, dir_amount;
+    float3 result = ApplyDirectionalCore(rgb,uv,dir_coverage,dir_amount);
+    if (shadow_source_color > 0.0)
+        result += (SourceShadowColor(rgb, dir_coverage) - rgb) * dir_amount;
+    return result;
+}
+float3 ApplyManualDropShadowCore(float3 linear_rgb, float2 uv, float coverage, out float occlusion) {
+    occlusion = 0.0;
+    if (spotlight_shadow <= 0.0 || coverage >= 0.999)
+        return linear_rgb;
+    float aspect = spotlight_canvas.x / spotlight_canvas.y;
+    float scale = SpotlightShadowScale();
+    float2 projected = SpotlightShadowProjection(uv);
+    float blur = (0.0005 + shadow_softness * 0.008) * (1.0 + 2.0 * subject_depth * shadow_follow);
+    float2 step = float2(blur / aspect, blur) * 0.5 / scale;
+    float shade = 0.0;
+    for (int y = -2; y <= 2; ++y) {
+        float wy = y == 0 ? 6.0 : (abs(y) == 1 ? 4.0 : 1.0);
+        for (int x = -2; x <= 2; ++x) {
+            float wx = x == 0 ? 6.0 : (abs(x) == 1 ? 4.0 : 1.0);
+            shade += SpotlightCoverage(projected + float2(x, y) * step) * (wx * wy / 256.0);
+        }
+    }
+    occlusion = saturate(spotlight_shadow * (1.0 - coverage)) * saturate(shade);
+    return linear_rgb * (1.0 - occlusion);
+}
+float3 ApplyManualDropShadow(float3 linear_rgb, float2 uv, float coverage) {
+    float occlusion;
+    float3 result = ApplyManualDropShadowCore(linear_rgb, uv, coverage, occlusion);
+    if (shadow_source_color > 0.0)
+        result = SourceShadowColor(result, occlusion);
+    return result;
+}
+float3 ApplySpotlightCore(float3 linear_rgb, float2 uv, out float out_occlusion, out float out_ambient,
+                          out float out_light_footprint, out float out_falloff, out float out_receive) {
+    out_occlusion = 0.0;
+    out_ambient = 1.0;
+    out_light_footprint = 0.0;
+    out_falloff = 0.0;
+    out_receive = 0.0;
     if (spotlight_amount <= 0.0 && spotlight_shadow <= 0.0) return linear_rgb;
     float aspect = spotlight_canvas.x / spotlight_canvas.y;
-    float2 metric = float2(aspect, 1.0);
     float coverage = SpotlightCoverage(uv);
     float radius = max(0.01, spotlight_size);
     float feather = max(0.001, radius * spotlight_softness * 0.16);
@@ -308,6 +387,7 @@ float3 ApplySpotlight(float3 linear_rgb, float2 uv) {
     float edge_distance = lerp(distance, surface_distance, coverage);
     float3 pool = spotlight_light_color*disk
         + SpotlightFringe((edge_distance-radius)/feather, 1.0-disk);
+    float light_footprint = max(pool.r,max(pool.g,pool.b));
     // Keep ambient illumination independent of the light blocked by the shadow.
     float ambient = exp2(-spotlight_darkness);
     float occlusion = 0.0;
@@ -352,9 +432,47 @@ float3 ApplySpotlight(float3 linear_rgb, float2 uv) {
     // the light there is no direct contribution to remove. Manual drop shadows
     // retain their independent image-darkening behavior.
     float falloff=lerp(SpotlightFalloff(uv,1.0),SpotlightFalloff(uv,plane),coverage);
-    float3 gain = ambient + (exp2(spotlight_brightness)-ambient)*pool*falloff*SurfacePattern(uv);
+    float3 gain = ambient + (exp2(spotlight_brightness)-ambient)*pool*falloff;
     float3 lit = lerp(linear_rgb, linear_rgb * gain, saturate(spotlight_amount*spotlight_surface));
-    return lerp(linear_rgb,lit,SpotlightReceive(uv)) * (1.0-occlusion*(1.0-shadow_follow));
+    float receive = SpotlightReceive(uv);
+    out_occlusion = occlusion;
+    out_ambient = ambient;
+    out_light_footprint = light_footprint;
+    out_falloff = falloff;
+    out_receive = receive;
+    return lerp(linear_rgb,lit,receive) * (1.0-occlusion*(1.0-shadow_follow));
+}
+float3 ApplySpotlightSimple(float3 linear_rgb, float2 uv) {
+    if (scene_light_type > 1.5) {
+        float dir_coverage, dir_amount;
+        float3 r = ApplyDirectionalCore(linear_rgb, uv, dir_coverage, dir_amount);
+        float occlusion;
+        return shadow_follow < .5 ? ApplyManualDropShadowCore(r, uv, SpotlightCoverage(uv), occlusion) : r;
+    }
+    if (scene_light_type > .5) {
+        float occlusion;
+        return shadow_follow < .5 ? ApplyManualDropShadowCore(linear_rgb, uv, SpotlightCoverage(uv), occlusion) : linear_rgb;
+    }
+    float occlusion, ambient, light_footprint, falloff, receive;
+    return ApplySpotlightCore(linear_rgb, uv, occlusion, ambient, light_footprint, falloff, receive);
+}
+float3 ApplySpotlight(float3 linear_rgb, float2 uv) {
+    if (scene_light_type > 1.5) {
+        float3 r = ApplyDirectional(linear_rgb, uv);
+        return shadow_follow < .5 ? ApplyManualDropShadow(r, uv, SpotlightCoverage(uv)) : r;
+    }
+    if (scene_light_type > .5)
+        return shadow_follow < .5 ? ApplyManualDropShadow(linear_rgb, uv, SpotlightCoverage(uv)) : linear_rgb;
+    if (spotlight_amount <= 0.0 && spotlight_shadow <= 0.0) return linear_rgb;
+    float occlusion, ambient, light_footprint, falloff, receive;
+    float3 result = ApplySpotlightCore(linear_rgb, uv, occlusion, ambient, light_footprint, falloff, receive);
+    if (shadow_source_color <= 0.0)
+        return result;
+    result = SourceShadowColor(result, occlusion*(1.0-shadow_follow));
+    float3 ambient_rgb = linear_rgb * ambient;
+    result += (SourceShadowColor(ambient_rgb, occlusion*shadow_follow*saturate(light_footprint*falloff)) - ambient_rgb) *
+              saturate(spotlight_amount*spotlight_surface) * receive;
+    return result;
 }
 
 
@@ -436,6 +554,7 @@ float3 ApplyLightRays(float3 linear_rgb,float2 uv,float alpha) {
     if (spotlight_source_overrides)
         receiving=spotlight_source_mask.SampleLevel(spotlight_sampler,uv,0.0).b/max(alpha,.00001);
     else receiving=1.0-SpotlightCoverage(uv)/max(alpha,.00001);
+    receiving=AtmosphereReceive(receiving,uv,alpha,true);
     float beam=rays_field.SampleLevel(spotlight_sampler,uv,0.0).r;
     // Add haze once, after reactive exposure and screen finishing. No feedback
     // into reactive metering/bloom, original scene alpha remains unchanged.

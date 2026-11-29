@@ -1,0 +1,61 @@
+uniform texture2d particle_symbol_material;
+uniform texture2d particle_custom_image_atlas;
+uniform float particle_custom_image_count = 0.0;
+uniform float particle_empty_image_tiles = 0.0;
+uniform bool particle_symbol_style = false;
+
+// Matches ParticleShape's saved IDs. Fireflies retain shape 3.
+bool ParticleIsSymbol(int shape) {
+    return shape == 6 || shape == 7;
+}
+
+bool ParticleIsCustomImage(int shape) {
+    return shape == 8;
+}
+bool ParticleUsesCustomImage(int shape) {
+    return ParticleIsCustomImage(shape) || (particle_symbol_style && ParticleIsSymbol(shape));
+}
+float ParticleImageTile(float tile_hash) {
+    return min(floor(saturate(tile_hash) * particle_custom_image_count), particle_custom_image_count - 1.0);
+}
+
+float2 ParticleSymbolMaterial(float2 position, float focus, float tile_hash) {
+    if (particle_symbol_style) {
+        if (particle_custom_image_count <= .5) return float2(0.0, 0.0);
+        float level = saturate((1.0 - focus * focus) * .90) * 7.0;
+        float lower = floor(level);
+        float tile = ParticleImageTile(tile_hash);
+        float2 uv = clamp(position / 5.0 + .5, .5 / 256.0, 255.5 / 256.0);
+        float v = (uv.y + tile) / particle_custom_image_count;
+        float2 a = particle_symbol_material.SampleLevel(
+            linear_sampler, float2((uv.x + lower) / 8.0, v), 0.0).rg;
+        float2 b = particle_symbol_material.SampleLevel(
+            linear_sampler, float2((uv.x + min(lower + 1.0, 7.0)) / 8.0, v), 0.0).rg;
+        return lerp(a, b, frac(level));
+    }
+    // Eight preblurred 256px tiles: R is material coverage, G is the wider glow profile.
+    float level = saturate((1.0 - focus * focus) * .90) * 7.0;
+    float lower = floor(level);
+    float2 uv = clamp(position / 5.0 + .5, .5 / 256.0, 255.5 / 256.0);
+    float2 a = particle_symbol_material.SampleLevel(linear_sampler, float2(uv.x, (uv.y + lower) / 8.0), 0.0).rg;
+    float2 b = particle_symbol_material.SampleLevel(linear_sampler, float2(uv.x, (uv.y + min(lower + 1.0, 7.0)) / 8.0), 0.0).rg;
+    return lerp(a, b, frac(level));
+}
+
+float4 ParticleCustomImageSample(float2 shape_pos, float focus, float tile_hash) {
+    if (particle_custom_image_count <= .5) return float4(0.0, 0.0, 0.0, 0.0);
+    float2 uv = shape_pos * .5 + .5;
+    if (uv.x <= 0.0 || uv.x >= 1.0 || uv.y <= 0.0 || uv.y >= 1.0) return float4(0.0, 0.0, 0.0, 0.0);
+    float tile = ParticleImageTile(tile_hash);
+    float level = saturate(1.0 - focus * focus) * 3.0;
+    float2 tile_uv = clamp(uv, .5 / 128.0, 127.5 / 128.0);
+    float v0 = (tile_uv.y + tile) / particle_custom_image_count;
+    if (level <= .001) {
+        return particle_custom_image_atlas.SampleLevel(linear_sampler, float2(tile_uv.x * .25, v0), 0.0);
+    }
+    float lower = floor(level);
+    float4 a = particle_custom_image_atlas.SampleLevel(linear_sampler, float2((tile_uv.x + lower) * .25, v0), 0.0);
+    float4 b = particle_custom_image_atlas.SampleLevel(
+        linear_sampler, float2((tile_uv.x + min(lower + 1.0, 3.0)) * .25, v0), 0.0);
+    return lerp(a, b, frac(level));
+}
