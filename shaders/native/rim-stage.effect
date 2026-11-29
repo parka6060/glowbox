@@ -50,11 +50,13 @@ struct GBRimSurface {
     float subject_fraction;
 };
 
-GBRimSurface GBApplyRimSurface(float3 subject_linear, float subject_fraction, float2 uv)
+GBRimSurface GBRimApplyCore(float3 subject_linear, float subject_fraction, float2 uv,
+                             float3 rim_color_linear, float follow_gain, out float visibility)
 {
     GBRimSurface surface;
     surface.linear_rgb = subject_linear;
     surface.subject_fraction = subject_fraction;
+    visibility = 0.0;
     if (subject_fraction <= 0.0)
         return surface;
     float contrast_value = clamp(gb_rim_contrast, -1.0, 1.0);
@@ -92,7 +94,6 @@ GBRimSurface GBApplyRimSurface(float3 subject_linear, float subject_fraction, fl
         surface.subject_fraction = saturate(lerp(subject_fraction, light_support, contrast_value));
     }
     float2 direction = gb_rim_axis_single;
-    float visibility;
     if (gb_rim_style == 1 || gb_rim_style == 3) {
         float2 left = gb_rim_axis_left;
         float2 right = gb_rim_axis_right;
@@ -109,8 +110,7 @@ GBRimSurface GBApplyRimSurface(float3 subject_linear, float subject_fraction, fl
     bool soft_rim = gb_rim_style < 2;
     float blend_visibility = soft_rim ? 1.0 : visibility;
     float3 neutral_display = GBRimNeutral(surface_display, gb_rim_blend_mode);
-    float3 illumination_linear = GBDecode(saturate(gb_rim_color)) *
-                                 (1.0 + clamp(gb_rim_brightness, 0.0, 10.0));
+    float3 illumination_linear = rim_color_linear * (1.0 + clamp(gb_rim_brightness, 0.0, 10.0));
     illumination_linear *= blend_visibility;
     if (gb_rim_blend_mode >= 9 && gb_rim_blend_mode <= 15)
         illumination_linear += GBDecodeBlend(neutral_display);
@@ -128,7 +128,25 @@ GBRimSurface GBApplyRimSurface(float3 subject_linear, float subject_fraction, fl
     if (soft_rim)
         lit_surface = lerp(surface.linear_rgb, lit_surface, visibility);
     surface.linear_rgb = lerp(surface.linear_rgb, lit_surface,
-                             surface.subject_fraction * saturate(gb_rim_opacity) * min(1.15, sqrt(FollowBrightnessGain(true))));
+                             surface.subject_fraction * saturate(gb_rim_opacity) * follow_gain);
+    return surface;
+}
+GBRimSurface GBApplyRimSurfaceSimple(float3 subject_linear, float subject_fraction, float2 uv)
+{
+    float visibility;
+    return GBRimApplyCore(subject_linear, subject_fraction, uv, GBDecode(saturate(gb_rim_color)), 1.0, visibility);
+}
+GBRimSurface GBApplyRimSurface(float3 subject_linear, float subject_fraction, float2 uv)
+{
+    float visibility;
+    GBRimSurface surface = GBRimApplyCore(subject_linear, subject_fraction, uv,
+                                          SourceRimColor(GBDecode(saturate(gb_rim_color))),
+                                          min(1.15, sqrt(FollowBrightnessGain(true))), visibility);
+    if (bounded_pipeline || gb_reactive_strength <= 0.0 ||
+        surface.subject_fraction <= 0.0 || visibility <= 0.0)
+        return surface;
+    bool soft_rim = gb_rim_style < 2;
+    float blend_visibility = soft_rim ? 1.0 : visibility;
     float3 reactive = GBReactiveRimLight(surface.linear_rgb, subject_linear, blend_visibility,
                                         gb_rim_opacity, surface.subject_fraction, uv);
     surface.linear_rgb = soft_rim ? lerp(surface.linear_rgb, reactive, visibility) : reactive;

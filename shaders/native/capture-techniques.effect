@@ -1,5 +1,7 @@
 uniform float mask_value;
 uniform float2 source_screen_weights;
+uniform float4 rim_border_uv_clamp;
+uniform float4 rim_border_uv_inner;
 
 float4 SubjectMask(Vertex v) : TARGET {
     float source_alpha = image.SampleLevel(linear_sampler, v.uv,0.0).a;
@@ -24,4 +26,18 @@ technique ViewportSubjectMask {
         vertex_shader = LayerViewportVS(v);
         pixel_shader = ViewportSubjectMask(v);
     }
+}
+
+float4 RimBorderExtend(Vertex v) : TARGET {
+    if (v.uv.x >= rim_border_uv_inner.x && v.uv.x <= rim_border_uv_inner.z &&
+        v.uv.y >= rim_border_uv_inner.y && v.uv.y <= rim_border_uv_inner.w)
+        discard;
+    float alpha = image.SampleLevel(linear_sampler,
+        clamp(v.uv, rim_border_uv_clamp.xy, rim_border_uv_clamp.zw), 0.0).a;
+    if (alpha <= .0001)
+        discard;
+    return float4(alpha, 0.0, 0.0, alpha);
+}
+technique RimBorderExtend {
+    pass { vertex_shader = VS(v); pixel_shader = RimBorderExtend(v); }
 }

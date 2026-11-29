@@ -1,6 +1,37 @@
 #include "compositor/compositor.hpp"
 
 namespace glowbox {
+obs_sceneitem_crop visible_item_crop(obs_sceneitem_t *item, const matrix4 &draw) {
+    obs_sceneitem_crop crop{};
+    obs_sceneitem_get_crop(item, &crop);
+    const auto type = obs_sceneitem_get_bounds_type(item);
+    if (!obs_sceneitem_get_bounds_crop(item) || (type != OBS_BOUNDS_SCALE_OUTER &&
+        type != OBS_BOUNDS_SCALE_TO_WIDTH && type != OBS_BOUNDS_SCALE_TO_HEIGHT)) return crop;
+
+    // OBS includes scaling in the draw matrix, but exposes only the manual source crop.
+    vec2 bounds, scale;
+    obs_sceneitem_get_bounds(item, &bounds);
+    obs_sceneitem_get_scale(item, &scale);
+    auto *source = obs_sceneitem_get_source(item);
+    const float sx = std::hypot(draw.x.x, draw.x.y), sy = std::hypot(draw.y.x, draw.y.y);
+    const float overflow_x = (float(obs_source_get_width(source)) - crop.left - crop.right) * sx - bounds.x;
+    const float overflow_y = (float(obs_source_get_height(source)) - crop.top - crop.bottom) * sy - bounds.y;
+    const bool horizontal = overflow_x > .1f;
+    if (!horizontal && overflow_y <= .1f) return crop;
+    const float units = horizontal ? sx : sy;
+    if (units <= 0.f) return crop;
+    const float excess = (horizontal ? overflow_x : overflow_y) / units;
+    const auto align = obs_sceneitem_get_bounds_alignment(item);
+    const auto near_edge = horizontal ? OBS_ALIGN_LEFT : OBS_ALIGN_TOP;
+    const auto far_edge = horizontal ? OBS_ALIGN_RIGHT : OBS_ALIGN_BOTTOM;
+    float first = (align & near_edge) ? 0.f : (align & far_edge) ? excess : excess * .5f;
+    float last = excess - first;
+    if ((horizontal ? scale.x : scale.y) < 0.f) std::swap(first, last);
+    (horizontal ? crop.left : crop.top) += int(std::round(first));
+    (horizontal ? crop.right : crop.bottom) += int(std::round(last));
+    return crop;
+}
+
 void draw_mask_scene(Compositor *filter, obs_scene_t *scene, LayerCaptureMode mode) {
     const bool subject = mode == LayerCaptureMode::SubjectCoverage;
     for (auto &item : filter->items) {
@@ -72,9 +103,18 @@ std::string subject_setting_key(obs_sceneitem_t *item) {
 // Keep selection identity on the item and migrate the old numeric keys once.
 void prepare_subject_settings(Compositor *f, obs_scene_t *scene) {
     // OBS can retain a failed source handle without a compositor instance.
-    if (!f || !scene || !f->layer_settings)
+    if (!f || !scene)
         return;
-    struct Context { Compositor *filter; obs_data_t *settings; } context{f, obs_source_get_settings(f->source)};
+    struct Context {
+        Compositor *filter;
+        obs_data_t *settings;
+        obs_data_t *layer_settings;
+        obs_data_t *migrated_layers = nullptr;
+    } context{f, obs_source_get_settings(f->source), retain_layer_settings(f)};
+    if (!context.layer_settings) {
+        obs_data_release(context.settings);
+        return;
+    }
     obs_scene_enum_items(scene, [](obs_scene_t *owner, obs_sceneitem_t *item, void *opaque) {
         auto &context = *static_cast<Context *>(opaque);
         auto *data = obs_sceneitem_get_private_settings(item);
@@ -84,15 +124,34 @@ void prepare_subject_settings(Compositor *f, obs_scene_t *scene) {
             obs_data_set_string(data, "glowbox_subject_key", key.c_str());
         }
         const std::string key = obs_data_get_string(data, "glowbox_subject_key");
-        for (auto *settings : {context.settings, context.filter->layer_settings}) {
-            if (obs_data_has_user_value(settings, legacy.c_str())) {
-                obs_data_set_bool(settings, key.c_str(), obs_data_get_bool(settings, legacy.c_str()));
-                obs_data_unset_user_value(settings, legacy.c_str());
+        if (obs_data_has_user_value(context.settings, legacy.c_str())) {
+            obs_data_set_bool(context.settings, key.c_str(), obs_data_get_bool(context.settings, legacy.c_str()));
+            obs_data_unset_user_value(context.settings, legacy.c_str());
+        }
+        obs_data_t *layers = context.migrated_layers ? context.migrated_layers : context.layer_settings;
+        if (obs_data_has_user_value(layers, legacy.c_str())) {
+            if (!context.migrated_layers) {
+                context.migrated_layers = obs_data_create();
+                obs_data_apply(context.migrated_layers, context.layer_settings);
+                layers = context.migrated_layers;
             }
+            obs_data_set_bool(layers, key.c_str(), obs_data_get_bool(layers, legacy.c_str()));
+            obs_data_unset_user_value(layers, legacy.c_str());
         }
         obs_data_release(data);
         return true;
     }, &context);
+    if (context.migrated_layers) {
+        obs_data_t *previous = nullptr;
+        {
+            std::lock_guard<std::mutex> lock(f->settings_mutex);
+            previous = f->layer_settings;
+            f->layer_settings = context.migrated_layers;
+        }
+        if (previous)
+            obs_data_release(previous);
+    }
+    obs_data_release(context.layer_settings);
     obs_data_release(context.settings);
 }
 static bool collect_item(obs_scene_t *, obs_sceneitem_t *item, void *data) {
@@ -102,7 +161,7 @@ static bool collect_item(obs_scene_t *, obs_sceneitem_t *item, void *data) {
     ((std::vector<obs_sceneitem_t *> *)data)->push_back(item);
     return true;
 }
-static obs_source_t *active_item_transition(obs_sceneitem_t *item) {
+obs_source_t *playing_item_transition(obs_sceneitem_t *item) {
     auto *transition = obs_sceneitem_get_transition(item, obs_sceneitem_visible(item));
     if (!transition)
         return nullptr;
@@ -113,7 +172,7 @@ static obs_source_t *active_item_transition(obs_sceneitem_t *item) {
     const bool playing = from != destination;
     obs_source_release(from);
     obs_source_release(destination);
-    return playing ? obs_source_get_ref(transition) : nullptr;
+    return playing ? transition : nullptr;
 }
 bool sync_mirror(Compositor *f, obs_scene_t *scene) {
     f->additive_background = false;
@@ -122,6 +181,14 @@ bool sync_mirror(Compositor *f, obs_scene_t *scene) {
         return false;
     }
     prepare_subject_settings(f, scene);
+    obs_data_t *layer_settings = retain_layer_settings(f);
+    struct RoleGuard {
+        obs_data_t *data;
+        ~RoleGuard() {
+            if (data)
+                obs_data_release(data);
+        }
+    } role_guard{layer_settings};
     std::vector<obs_sceneitem_t *> live;
     obs_scene_enum_items(scene, collect_item, &live);
     bool has_group = false;
@@ -156,17 +223,14 @@ bool sync_mirror(Compositor *f, obs_scene_t *scene) {
         for (size_t i = 0; i <= index; ++i) {
             auto *item = live[i];
             if (!obs_sceneitem_visible(item)) {
-                auto *transition = active_item_transition(item);
-                const bool is_hiding = transition != nullptr;
-                obs_source_release(transition);
-                if (is_hiding)
+                if (playing_item_transition(item))
                     return false;
                 continue;
             }
             const auto policy = source_policy(obs_sceneitem_get_source(item));
             if (policy.receive >= 0 || policy.produce_effects != 1 || policy.receive_effects != 1 ||
                 policy.receive_spotlight != 1 || policy.receive_rays != 1 || policy.reactive_override >= 0 ||
-                obs_data_get_bool(f->layer_settings, subject_setting_key(item).c_str()))
+                (layer_settings && obs_data_get_bool(layer_settings, subject_setting_key(item).c_str())))
                 return false;
             const auto mode = obs_sceneitem_get_blending_mode(item);
             if (mode != OBS_BLEND_NORMAL && mode != OBS_BLEND_SCREEN &&
@@ -270,7 +334,7 @@ bool sync_mirror(Compositor *f, obs_scene_t *scene) {
     if (supported)
         for (size_t i = 0; i < live.size(); ++i) {
             auto &entry = f->items[i];
-            auto *transition = f->scene_capture_callback ? nullptr : active_item_transition(live[i]);
+            auto *transition = f->scene_capture_callback ? nullptr : obs_source_get_ref(playing_item_transition(live[i]));
             obs_source_release(entry.view->transition);
             entry.view->transition = transition;
             const bool visible = obs_sceneitem_visible(live[i]) || transition;
@@ -289,7 +353,7 @@ bool sync_mirror(Compositor *f, obs_scene_t *scene) {
             bool transform_changed =
                 !entry.configured || memcmp(&transform, &entry.transform, sizeof(transform)) != 0;
             bool crop_changed = !entry.configured || memcmp(&crop, &entry.crop, sizeof(crop)) != 0;
-            bool subject = obs_data_get_bool(f->layer_settings, subject_setting_key(live[i]).c_str());
+            bool subject = layer_settings && obs_data_get_bool(layer_settings, subject_setting_key(live[i]).c_str());
             entry.view->is_subject_plane=subject;
             const auto view_translation=scene_plane_translation(f->view,subject?subject_plane_distance(f->subject_depth):1.f,float(f->height));
             transform_changed=transform_changed || entry.view_translation.x!=view_translation.x || entry.view_translation.y!=view_translation.y;
@@ -347,21 +411,28 @@ bool sync_mirror(Compositor *f, obs_scene_t *scene) {
     return supported;
 }
 void configure_layers(Compositor *f, bool background_only) {
+    obs_data_t *layer_settings = retain_layer_settings(f);
+    struct RoleGuard {
+        obs_data_t *data;
+        ~RoleGuard() {
+            if (data)
+                obs_data_release(data);
+        }
+    } role_guard{layer_settings};
     const bool source_matching = std::any_of(f->items.begin(), f->items.end(),
         [](const MirrorItem &item) { return item.view->treatment.match_override >= 0; });
-    const bool selected = std::any_of(f->items.begin(), f->items.end(), [&](const MirrorItem &item) {
+    const bool selected = layer_settings && std::any_of(f->items.begin(), f->items.end(), [&](const MirrorItem &item) {
         return item.view->protection == SourceProtection::None &&
-            obs_data_get_bool(f->layer_settings, subject_setting_key(item.item).c_str());
+            obs_data_get_bool(layer_settings, subject_setting_key(item.item).c_str());
     });
     for (auto &item : f->items) {
         std::string key = subject_setting_key(item.item);
-        bool subject = obs_data_get_bool(f->layer_settings, key.c_str());
+        bool subject = layer_settings && obs_data_get_bool(layer_settings, key.c_str());
         item.view->skip = false;
         item.view->mask = false;
         item.view->is_subject_plane=subject;
         subject = subject && item.view->protection == SourceProtection::None;
         item.view->is_treated_subject = subject;
-        item.view->exposure_gain = 1;
         item.view->color_match_amount =
             !background_only && gs_texrender_get_texture(f->color_sample)
                 ? (item.view->treatment.match_override >= 0 ? item.view->treatment.match_override

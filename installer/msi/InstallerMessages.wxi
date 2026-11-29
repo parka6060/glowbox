@@ -1,0 +1,144 @@
+<Include xmlns="http://schemas.microsoft.com/wix/2006/wi">
+  <Dialog Id="GlowboxSetupBlocked" Width="384" Height="234" Title="Glowbox Setup">
+    <Control Id="OK" Type="PushButton" X="318" Y="207" Width="56" Height="17" Text="OK" Default="yes" Cancel="yes">
+      <Publish Property="GlowboxBlocked" Value="1">1</Publish>
+      <Publish Event="EndDialog" Value="Exit">1</Publish>
+    </Control>
+    <?include Portrait.wxi?>
+    <Control Id="Title" Type="Text" X="201" Y="72" Width="173" Height="30" Text="{\GlowboxHeading}Setup can&apos;t continue">
+      <Condition Action="hide">$(var.OtherBuild)</Condition>
+    </Control>
+    <Control Id="InstalledTitle" Type="Text" X="201" Y="72" Width="173" Height="30" Text="{\GlowboxHeading}Glowbox is already installed" Hidden="yes">
+      <Condition Action="show">$(var.OtherBuild)</Condition>
+    </Control>
+    <Control Id="MessageAnotherBuildInstalled" Type="Text" X="201" Y="106" Width="173" Height="91" Text="!(loc.AnotherBuildInstalled)" Hidden="yes">
+      <Condition Action="show">$(var.OtherBuild)</Condition>
+    </Control>
+    <Control Id="MessageNewerBuild" Type="Text" X="201" Y="106" Width="173" Height="91" Text="!(loc.NewerBuild)" Hidden="yes">
+      <Condition Action="show">NOT $(var.OtherBuild) AND WIX_DOWNGRADE_DETECTED</Condition>
+    </Control>
+    <Control Id="MessageUnfinishedSetup" Type="Text" X="201" Y="106" Width="173" Height="91" Text="!(loc.UnfinishedSetup)" Hidden="yes">
+      <Condition Action="show">$(var.VersionOK) AND EXE_RECOVERY</Condition>
+    </Control>
+    <Control Id="MessagePortable" Type="Text" X="201" Y="106" Width="173" Height="91" Text="!(loc.Portable)" Hidden="yes">
+      <Condition Action="show">$(var.RecoveryOK) AND PORTABLE_OBS</Condition>
+    </Control>
+    <Control Id="MessageMissingObs" Type="Text" X="201" Y="106" Width="173" Height="91" Text="!(loc.MissingObs)" Hidden="yes">
+      <Condition Action="show">$(var.LayoutOK) AND NOT (SUPPORTED_OBS_EXE AND SUPPORTED_OBS_DLL)</Condition>
+    </Control>
+    <Control Id="MessageLegacyDll" Type="Text" X="201" Y="106" Width="173" Height="91" Text="!(loc.LegacyDll)" Hidden="yes">
+      <Condition Action="show">$(var.ObsOK) AND LEGACY_PLUGIN_DLL</Condition>
+    </Control>
+  </Dialog>
+
+  <Dialog Id="CancelDlg" Width="384" Height="234" Title="Glowbox Setup">
+    <Control Id="No" Type="PushButton" X="296" Y="207" Width="78" Height="17" Text="&amp;Continue setup" Default="yes" Cancel="yes">
+      <Publish Event="EndDialog" Value="Return">1</Publish>
+    </Control>
+    <?include Portrait.wxi?>
+    <Control Id="Title" Type="Text" X="201" Y="72" Width="173" Height="30" Text="{\GlowboxHeading}Exit setup?" />
+    <Control Id="Description" Type="Text" X="201" Y="106" Width="173" Height="70" Text="You can run the installer again later." />
+    <Control Id="Yes" Type="PushButton" X="218" Y="207" Width="73" Height="17" Text="E&amp;xit setup">
+      <Publish Event="EndDialog" Value="Exit">1</Publish>
+    </Control>
+  </Dialog>
+
+  <Dialog Id="UserExit" Width="384" Height="234" Title="Glowbox Setup">
+    <Control Id="Finish" Type="PushButton" X="318" Y="207" Width="56" Height="17" Text="&amp;Finish" Default="yes" Cancel="yes">
+      <Publish Event="EndDialog" Value="Exit">1</Publish>
+    </Control>
+    <?include Portrait.wxi?>
+    <Control Id="Title" Type="Text" X="201" Y="72" Width="173" Height="30" Text="{\GlowboxHeading}Setup canceled" />
+    <Control Id="Description" Type="Text" X="201" Y="106" Width="173" Height="70" Text="Run the installer again when you&apos;re ready." />
+  </Dialog>
+
+  <Dialog Id="FatalError" Width="384" Height="234" Title="Glowbox Setup">
+    <Control Id="Finish" Type="PushButton" X="318" Y="207" Width="56" Height="17" Text="&amp;Finish" Default="yes" Cancel="yes">
+      <Publish Event="EndDialog" Value="Exit">1</Publish>
+    </Control>
+    <?include Portrait.wxi?>
+    <Control Id="Title" Type="Text" X="201" Y="72" Width="173" Height="30" Text="{\GlowboxHeading}Setup couldn&apos;t finish" />
+    <Control Id="Description" Type="Text" X="201" Y="106" Width="173" Height="70" Text="Close OBS and try running the installer again." />
+  </Dialog>
+
+  <Dialog Id="FilesInUse" Width="384" Height="234" Title="Glowbox Setup" KeepModeless="yes">
+    <Control Id="Retry" Type="PushButton" X="318" Y="207" Width="56" Height="17" Text="&amp;Retry" Default="yes">
+      <Publish Event="EndDialog" Value="Retry">1</Publish>
+    </Control>
+    <?include Portrait.wxi?>
+    <Control Id="Title" Type="Text" X="201" Y="18" Width="173" Height="27" Text="{\GlowboxHeading}Files in use" />
+    <Control Id="Description" Type="Text" X="201" Y="50" Width="173" Height="32" Text="Close the apps listed below, then choose Retry." />
+    <Control Id="List" Type="ListBox" X="201" Y="86" Width="173" Height="107" Property="FileInUseProcess" Sunken="yes" />
+    <Control Id="Exit" Type="PushButton" X="201" Y="207" Width="53" Height="17" Text="E&amp;xit" Cancel="yes">
+      <Publish Event="EndDialog" Value="Exit">1</Publish>
+    </Control>
+    <Control Id="Ignore" Type="PushButton" X="259" Y="207" Width="54" Height="17" Text="&amp;Ignore">
+      <Publish Event="EndDialog" Value="Ignore">1</Publish>
+    </Control>
+  </Dialog>
+
+  <Dialog Id="MsiRMFilesInUse" Width="384" Height="234" Title="Glowbox Setup" KeepModeless="yes">
+    <Control Id="OK" Type="PushButton" X="257" Y="207" Width="56" Height="17" Text="OK" Default="yes">
+      <Publish Event="RMShutdownAndRestart" Value="0">GlowboxFilesInUseChoice="UseRM"</Publish>
+      <Publish Event="EndDialog" Value="Return">1</Publish>
+    </Control>
+    <?include Portrait.wxi?>
+    <Control Id="Title" Type="Text" X="201" Y="18" Width="173" Height="27" Text="{\GlowboxHeading}Files in use" />
+    <Control Id="Description" Type="Text" X="201" Y="50" Width="173" Height="32" Text="These apps are using files Glowbox needs to replace." />
+    <Control Id="List" Type="ListBox" X="201" Y="86" Width="173" Height="62" Property="FileInUseProcess" Sunken="yes" />
+    <Control Id="ShutdownOption" Type="RadioButtonGroup" X="201" Y="153" Width="173" Height="42" Property="GlowboxFilesInUseChoice">
+      <RadioButtonGroup Property="GlowboxFilesInUseChoice">
+        <RadioButton Value="UseRM" X="0" Y="0" Width="173" Height="17" Text="Close and restart these apps" />
+        <RadioButton Value="DontUseRM" X="0" Y="21" Width="173" Height="17" Text="Keep apps open and reboot later" />
+      </RadioButtonGroup>
+    </Control>
+    <Control Id="Cancel" Type="PushButton" X="318" Y="207" Width="56" Height="17" Text="Cancel" Cancel="yes">
+      <Publish Event="EndDialog" Value="Exit">1</Publish>
+    </Control>
+  </Dialog>
+
+  <Dialog Id="WaitForCostingDlg" Width="384" Height="234" Title="Glowbox Setup">
+    <Control Id="Return" Type="PushButton" X="318" Y="207" Width="56" Height="17" Text="Return" Default="yes" Cancel="yes">
+      <Publish Event="EndDialog" Value="Exit">1</Publish>
+    </Control>
+    <?include Portrait.wxi?>
+    <Control Id="Title" Type="Text" X="201" Y="72" Width="173" Height="30" Text="{\GlowboxHeading}Checking disk space" />
+    <Control Id="Description" Type="Text" X="201" Y="106" Width="173" Height="70" Text="Windows is calculating how much space Glowbox needs." />
+  </Dialog>
+
+  <Dialog Id="OutOfDiskDlg" Width="384" Height="234" Title="Glowbox Setup">
+    <Control Id="OK" Type="PushButton" X="318" Y="207" Width="56" Height="17" Text="OK" Default="yes" Cancel="yes">
+      <Publish Event="EndDialog" Value="Return">1</Publish>
+    </Control>
+    <?include Portrait.wxi?>
+    <Control Id="Title" Type="Text" X="201" Y="18" Width="173" Height="27" Text="{\GlowboxHeading}More disk space needed" />
+    <Control Id="Description" Type="Text" X="201" Y="50" Width="173" Height="32" Text="Free space on the highlighted drive, then try again." />
+    <Control Id="VolumeList" Type="VolumeCostList" X="201" Y="86" Width="173" Height="107" Text="{55}{50}{50}{50}{50}" Sunken="yes" Fixed="yes" Remote="yes" />
+  </Dialog>
+
+  <Dialog Id="ErrorDlg" Width="384" Height="234" Title="Glowbox Setup" ErrorDialog="yes">
+    <Control Id="ErrorText" Type="Text" X="201" Y="48" Width="173" Height="146" Text="Information text" NoPrefix="yes" TabSkip="no" />
+    <?include Portrait.wxi?>
+    <Control Id="A" Type="PushButton" X="318" Y="207" Width="56" Height="17" Text="Abort" TabSkip="yes">
+      <Publish Event="EndDialog" Value="ErrorAbort">1</Publish>
+    </Control>
+    <Control Id="C" Type="PushButton" X="318" Y="207" Width="56" Height="17" Text="Cancel" TabSkip="yes">
+      <Publish Event="EndDialog" Value="ErrorCancel">1</Publish>
+    </Control>
+    <Control Id="I" Type="PushButton" X="318" Y="207" Width="56" Height="17" Text="Ignore" TabSkip="yes">
+      <Publish Event="EndDialog" Value="ErrorIgnore">1</Publish>
+    </Control>
+    <Control Id="N" Type="PushButton" X="318" Y="207" Width="56" Height="17" Text="No" TabSkip="yes">
+      <Publish Event="EndDialog" Value="ErrorNo">1</Publish>
+    </Control>
+    <Control Id="O" Type="PushButton" X="318" Y="207" Width="56" Height="17" Text="OK" TabSkip="yes">
+      <Publish Event="EndDialog" Value="ErrorOk">1</Publish>
+    </Control>
+    <Control Id="R" Type="PushButton" X="318" Y="207" Width="56" Height="17" Text="Retry" TabSkip="yes">
+      <Publish Event="EndDialog" Value="ErrorRetry">1</Publish>
+    </Control>
+    <Control Id="Y" Type="PushButton" X="318" Y="207" Width="56" Height="17" Text="Yes" TabSkip="yes">
+      <Publish Event="EndDialog" Value="ErrorYes">1</Publish>
+    </Control>
+  </Dialog>
+</Include>

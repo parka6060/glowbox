@@ -1,0 +1,43 @@
+// One pixel holds brightness, the second holds colour when source colour is enabled. This keeps scene passes within OBS's eight-texture limit.
+uniform texture2d reactive_controls;
+uniform float rim_source_color = 0.0;
+uniform float rim_source_saturation = 1.5;
+uniform float shadow_source_color = 0.0;
+uniform float shadow_source_saturation = 1.0;
+sampler_state source_color_sampler { Filter = Linear; AddressU = Clamp; AddressV = Clamp; };
+
+// RGB is unit-peak linear colour times confidence, alpha is confidence, not brightness.
+float4 SourceColor(float saturation) {
+    float4 signal = reactive_controls.SampleLevel(source_color_sampler, float2(.75,.5), 0.0);
+    float3 color = signal.rgb / max(signal.a, .00001);
+    if (saturation > 1.0) {
+        float neutral = min(color.r, min(color.g, color.b)) * .7 * (saturation-1.0);
+        color = (color-neutral) / max(1.0-neutral, .00001);
+    } else {
+        color = lerp(float3(1,1,1), color, saturation);
+    }
+    return float4(color, signal.a);
+}
+
+float3 SourceRimColor(float3 baseline) {
+    if (rim_source_color <= 0.0) return baseline;
+    float4 source = SourceColor(rim_source_saturation);
+    return lerp(baseline, source.rgb, saturate(rim_source_color * source.a));
+}
+
+float3 SourceShadowColor(float3 baseline, float coverage) {
+    if (shadow_source_color <= 0.0 || shadow_source_saturation <= 0.0 || coverage <= 0.0) return baseline;
+    const float3 weights = float3(.2126,.7152,.0722);
+    float luminance = dot(baseline, weights);
+    if (luminance <= .000001) return baseline;
+    float4 source = SourceColor(shadow_source_saturation);
+    if (source.a <= 0.0) return baseline;
+    float3 tinted = baseline * (.03 + .97 * source.rgb);
+    tinted *= luminance / max(dot(tinted, weights), .000001);
+    // Keep the shadow's luminance and fit the hue without clipping its channels.
+    float peak = max(tinted.r, max(tinted.g, tinted.b));
+    float limit = max(1.0, max(baseline.r, max(baseline.g, baseline.b)));
+    float fit = saturate((limit - luminance) / max(peak - luminance, .000001));
+    tinted = lerp(float3(luminance,luminance,luminance), tinted, fit);
+    return lerp(baseline, tinted, saturate(shadow_source_color * source.a * coverage));
+}

@@ -1,0 +1,150 @@
+<?xml version="1.0" encoding="utf-8"?>
+<Wix xmlns="http://schemas.microsoft.com/wix/2006/wi">
+  <?include SetupChecks.wxi?>
+  <?define GlowboxUpgradeCode = "E3D5F17D-0065-4077-97D4-DE6937B74479" ?>
+  <Product Id="*" Name="Glowbox Compositor $(var.Version) Preview"
+           Language="1033" Version="$(var.Version)" Manufacturer="Glowbox"
+           UpgradeCode="$(var.GlowboxUpgradeCode)">
+    <Package InstallerVersion="500" Compressed="yes"
+             InstallScope="perMachine" Platform="x64" />
+    <!-- Keep component paths stable: Windows installs the new files before retiring the old registration. -->
+    <MajorUpgrade Schedule="afterInstallExecute" DowngradeErrorMessage="!(loc.NewerBuild)" />
+    <Upgrade Id="$(var.GlowboxUpgradeCode)">
+      <UpgradeVersion Minimum="$(var.Version)" Maximum="$(var.Version)" IncludeMinimum="yes" IncludeMaximum="yes"
+                      OnlyDetect="yes" Property="OTHER_SAME_VERSION" />
+    </Upgrade>
+    <Condition Message="!(loc.AnotherBuildInstalled)">
+      NOT $(var.OtherBuild)
+    </Condition>
+    <MediaTemplate EmbedCab="yes" />
+    <Icon Id="Glowbox.ico" SourceFile="$(var.SourceRoot)\installer\msi\glowbox.ico" />
+    <Property Id="ARPPRODUCTICON" Value="Glowbox.ico" />
+    <Property Id="ARPURLINFOABOUT" Value="https://glowbox.eninabox.art/" />
+    <Property Id="ARPNOMODIFY" Value="1" />
+    <Property Id="MSIRESTARTMANAGERCONTROL" Value="DisableShutdown" />
+
+    <Property Id="SUPPORTED_OBS_EXE" Secure="yes">
+      <DirectorySearch Id="SearchObsExe" Path="[ProgramFiles64Folder]obs-studio\bin\64bit" Depth="0">
+        <FileSearch Name="obs64.exe" MinVersion="32.1.65535.65535" />
+      </DirectorySearch>
+    </Property>
+    <Property Id="SUPPORTED_OBS_DLL" Secure="yes">
+      <DirectorySearch Id="SearchObsDll" Path="[ProgramFiles64Folder]obs-studio\bin\64bit" Depth="0">
+        <FileSearch Name="obs.dll" MinVersion="32.1.65535.65535" />
+      </DirectorySearch>
+    </Property>
+    <Property Id="LEGACY_PLUGIN_DLL" Secure="yes">
+      <DirectorySearch Id="SearchSharedShoebox" Path="[CommonAppDataFolder]obs-studio\plugins\shoebox" Depth="0">
+        <FileSearch Name="shoebox.dll" />
+      </DirectorySearch>
+      <DirectorySearch Id="SearchSharedShoeboxBin" Path="[CommonAppDataFolder]obs-studio\plugins\shoebox\bin\64bit" Depth="0">
+        <FileSearch Name="shoebox.dll" />
+      </DirectorySearch>
+      <DirectorySearch Id="SearchLegacyGlowbox" Path="[ProgramFiles64Folder]obs-studio\obs-plugins\64bit" Depth="0">
+        <FileSearch Name="glowbox.dll" />
+      </DirectorySearch>
+      <DirectorySearch Id="SearchLegacyShoebox" Path="[ProgramFiles64Folder]obs-studio\obs-plugins\64bit" Depth="0">
+        <FileSearch Name="shoebox.dll" />
+      </DirectorySearch>
+    </Property>
+    <Property Id="EXE_RECOVERY" Secure="yes">
+      <DirectorySearch Id="SearchPending" Path="[ProgramFiles64Folder]obs-studio" Depth="0">
+        <FileSearch Name=".glowbox-install.pending" />
+      </DirectorySearch>
+      <DirectorySearch Id="SearchOwner" Path="[CommonAppDataFolder]obs-studio\plugins\glowbox" Depth="0">
+        <FileSearch Name=".glowbox-install.owner" />
+      </DirectorySearch>
+      <DirectorySearch Id="SearchLock" Path="[CommonAppDataFolder]obs-studio\plugins\glowbox" Depth="0">
+        <FileSearch Name=".glowbox-install.lock" />
+      </DirectorySearch>
+    </Property>
+    <Condition Message="!(loc.UnfinishedSetup)">
+      NOT $(var.ExeRecovery)
+    </Condition>
+    <Property Id="PORTABLE_OBS" Secure="yes">
+      <DirectorySearch Id="FindPortableShort" Path="[ProgramFiles64Folder]obs-studio" Depth="0"><FileSearch Name="portable_mode" /></DirectorySearch>
+      <DirectorySearch Id="FindPortableLong" Path="[ProgramFiles64Folder]obs-studio" Depth="0"><FileSearch Name="obs_portable_mode" /></DirectorySearch>
+      <DirectorySearch Id="FindPortableShortText" Path="[ProgramFiles64Folder]obs-studio" Depth="0"><FileSearch Name="portable_mode.txt" /></DirectorySearch>
+      <DirectorySearch Id="FindPortableLongText" Path="[ProgramFiles64Folder]obs-studio" Depth="0"><FileSearch Name="obs_portable_mode.txt" /></DirectorySearch>
+    </Property>
+    <Condition Message="!(loc.Portable)">
+      NOT $(var.Portable)
+    </Condition>
+    <Condition Message="!(loc.MissingObs)">
+      NOT $(var.MissingObs)
+    </Condition>
+    <Condition Message="!(loc.LegacyDll)">
+      NOT $(var.LegacyDll)
+    </Condition>
+
+    <Binary Id="GlowboxPortrait" SourceFile="$(var.BrandingRoot)\portrait.bmp" />
+    <UIRef Id="GlowboxInstallerUi" />
+
+    <Directory Id="TARGETDIR" Name="SourceDir">
+      <Directory Id="CommonAppDataFolder">
+        <Directory Id="ObsDataFolder" Name="obs-studio">
+          <Directory Id="ObsPluginsFolder" Name="plugins">
+            <Directory Id="GlowboxFolder" Name="glowbox">
+              <Component Id="MainPlugin" Guid="*" Win64="yes">
+                <RemoveFolder Id="RemoveGlowboxFolder" On="uninstall" />
+                <File Id="MainPluginFile" Source="$(var.PluginRoot)\obs-plugins\64bit\glowbox.dll" KeyPath="yes" />
+              </Component>
+              <Component Id="LicenseDoc" Guid="*" Win64="yes">
+                <RemoveFile Id="CleanPriorLicense" Name="LICENSE" On="install" />
+                <File Id="LicenseDocFile" Source="$(var.SourceRoot)\LICENSE" KeyPath="yes" />
+              </Component>
+              <Directory Id="GlowboxBinFolder" Name="bin">
+                <Directory Id="GlowboxBin64Folder" Name="64bit">
+                  <Component Id="CompatiblePlugin" Guid="*" Win64="yes">
+                    <RemoveFolder Id="RemoveGlowboxBin64Folder" On="uninstall" />
+                    <RemoveFolder Id="RemoveGlowboxBinFolder" Directory="GlowboxBinFolder" On="uninstall" />
+                    <File Id="CompatiblePluginFile" Source="$(var.PluginRoot)\obs-plugins\64bit\glowbox.dll" KeyPath="yes" />
+                  </Component>
+                </Directory>
+              </Directory>
+              <Directory Id="GlowboxAssetsFolder" Name="data">
+                <Component Id="CompositorEffect" Guid="*" Win64="yes">
+                  <RemoveFile Id="CleanPriorCompositorEffect" Name="compositor.effect" On="install" />
+                  <RemoveFolder Id="RemoveGlowboxAssetsFolder" On="uninstall" />
+                  <File Id="CompositorEffectFile" Source="$(var.PluginRoot)\data\obs-plugins\glowbox\compositor.effect" KeyPath="yes" />
+                </Component>
+                <Component Id="LoadingFailedImage" Guid="*" Win64="yes">
+                  <RemoveFile Id="CleanPriorLoadingFailed" Name="loading-failed.png" On="install" />
+                  <File Id="LoadingFailedImageFile" Source="$(var.PluginRoot)\data\obs-plugins\glowbox\loading-failed.png" KeyPath="yes" />
+                </Component>
+                <Component Id="LoadingImage" Guid="*" Win64="yes">
+                  <RemoveFile Id="CleanPriorLoading" Name="loading.png" On="install" />
+                  <File Id="LoadingImageFile" Source="$(var.PluginRoot)\data\obs-plugins\glowbox\loading.png" KeyPath="yes" />
+                </Component>
+                <Component Id="SpinnerImage" Guid="*" Win64="yes">
+                  <RemoveFile Id="CleanPriorSpinner" Name="spinner.png" On="install" />
+                  <File Id="SpinnerImageFile" Source="$(var.PluginRoot)\data\obs-plugins\glowbox\spinner.png" KeyPath="yes" />
+                </Component>
+                <Component Id="HeartsMaterial" Guid="*" Win64="yes">
+                  <RemoveFile Id="CleanPriorHeartsMaterial" Name="hearts-material.rg16f" On="install" />
+                  <File Id="HeartsMaterialFile" Source="$(var.PluginRoot)\data\obs-plugins\glowbox\hearts-material.rg16f" KeyPath="yes" />
+                </Component>
+                <Component Id="StarsMaterial" Guid="*" Win64="yes">
+                  <RemoveFile Id="CleanPriorStarsMaterial" Name="stars-material.rg16f" On="install" />
+                  <File Id="StarsMaterialFile" Source="$(var.PluginRoot)\data\obs-plugins\glowbox\stars-material.rg16f" KeyPath="yes" />
+                </Component>
+              </Directory>
+            </Directory>
+          </Directory>
+        </Directory>
+      </Directory>
+    </Directory>
+
+    <Feature Id="Glowbox" Title="Glowbox Compositor" Level="1">
+      <ComponentRef Id="MainPlugin" />
+      <ComponentRef Id="LicenseDoc" />
+      <ComponentRef Id="CompatiblePlugin" />
+      <ComponentRef Id="CompositorEffect" />
+      <ComponentRef Id="LoadingFailedImage" />
+      <ComponentRef Id="LoadingImage" />
+      <ComponentRef Id="SpinnerImage" />
+      <ComponentRef Id="HeartsMaterial" />
+      <ComponentRef Id="StarsMaterial" />
+    </Feature>
+  </Product>
+</Wix>

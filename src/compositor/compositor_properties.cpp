@@ -1,3 +1,4 @@
+#include "bounded_setting.hpp"
 #include "compositor/compositor.hpp"
 #include "properties_ui.hpp"
 
@@ -7,8 +8,8 @@ static const char *subject_unavailable(obs_source_t *filter) {
     auto *scene = parent ? obs_scene_from_source(parent) : nullptr;
     if (!scene)
         return "Add Glowbox to a scene to choose Subject items.";
-    if (obs_filter_get_target(filter) != parent)
-        return "Move Glowbox first in the filter list to use Subject controls.";
+    if (effective_filter_target(filter) != parent)
+        return "Move Glowbox above active filters to use Subject controls.";
     obs_video_info video = {};
     if (obs_get_video_info(&video) && (obs_source_get_base_width(parent) != video.base_width ||
                                        obs_source_get_base_height(parent) != video.base_height))
@@ -44,18 +45,49 @@ static bool rim_direction_changed(obs_properties_t *p, obs_property_t *, obs_dat
 }
 
 static bool shadow_direction_changed(obs_properties_t *p, obs_property_t *, obs_data_t *s) {
-    const bool manual = obs_data_get_int(s,"shadow_follow") == 0 || !scene_light_available(p);
+    auto *shadow_toggle = obs_properties_get(p, "shadow_enabled");
+    const bool shadow_visible = shadow_toggle && obs_data_get_bool(s, "shadow_enabled") &&
+                                obs_property_enabled(shadow_toggle);
+    const bool linked = obs_data_get_int(s, "shadow_follow") != 0;
+    const bool manual = !linked || !scene_light_available(p);
     auto *status = obs_properties_get(p, "shadow_link_status");
     obs_property_set_description(status, manual
         ? "Glowbox Light unavailable. Using the saved manual shadow."
-        : "Linked to Glowbox Light. Subject Depth controls projection and size.");
-    obs_property_set_visible(status, obs_data_get_bool(s, "shadow_enabled") && obs_data_get_int(s, "shadow_follow") != 0 &&
-        obs_property_enabled(obs_properties_get(p, "shadow_enabled")));
+        : "Linked to Glowbox Light. Subject Separation controls projection and size.");
+    obs_property_set_visible(status, shadow_visible && linked);
     for (const char *key : {"shadow_size", "shadow_distance", "shadow_angle"}) {
-        auto *control = obs_properties_get(p,key);
-        if (control) obs_property_set_enabled(control,manual);
+        auto *control = obs_properties_get(p, key);
+        if (control) {
+            obs_property_set_enabled(control, manual);
+            obs_property_set_visible(control, shadow_visible && manual);
+        }
     }
     return true;
+}
+static bool update_source_color_controls(obs_properties_t *p, obs_property_t *, obs_data_t *s) {
+    const bool has_light = property_source_available(s, "light_source");
+    auto *rim_toggle = obs_properties_get(p, "rim_enabled");
+    const bool rim_visible = rim_toggle && obs_data_get_bool(s, "rim_enabled") &&
+                             obs_property_enabled(rim_toggle);
+    const bool has_rim_src_color = bounded_setting(s, "rim_source_color", 0.f, 1.f) > 0.f;
+    auto *shadow_toggle = obs_properties_get(p, "shadow_enabled");
+    const bool shadow_visible = shadow_toggle && obs_data_get_bool(s, "shadow_enabled") &&
+                                obs_property_enabled(shadow_toggle);
+    const bool has_shadow_src_color = bounded_setting(s, "shadow_source_color", 0.f, 1.f) > 0.f;
+    bool changed = false;
+    const auto show = [&](const char *key, bool visible) {
+        if (auto *prop = obs_properties_get(p, key)) {
+            if (obs_property_visible(prop) != visible) {
+                obs_property_set_visible(prop, visible);
+                changed = true;
+            }
+        }
+    };
+    show("rim_source_color", rim_visible && has_light);
+    show("rim_source_saturation", rim_visible && has_light && has_rim_src_color);
+    show("shadow_source_color", shadow_visible && has_light);
+    show("shadow_source_saturation", shadow_visible && has_light && has_shadow_src_color);
+    return changed;
 }
 static bool effect_enabled_changed(obs_properties_t *p, obs_property_t *toggle, obs_data_t *settings) {
     auto *controls = obs_property_group_content(toggle);
@@ -63,8 +95,11 @@ static bool effect_enabled_changed(obs_properties_t *p, obs_property_t *toggle, 
                          obs_property_enabled(toggle);
     for (auto *item = obs_properties_first(controls); item; obs_property_next(&item))
         obs_property_set_visible(item, visible);
-    if(!strcmp(obs_property_name(toggle),"rim_enabled") || !strcmp(obs_property_name(toggle),"spotlight_enabled"))rim_direction_changed(p,nullptr,settings);
-    shadow_direction_changed(p,nullptr,settings);
+    if (!strcmp(obs_property_name(toggle), "rim_enabled") ||
+        !strcmp(obs_property_name(toggle), "spotlight_enabled"))
+        rim_direction_changed(p, nullptr, settings);
+    shadow_direction_changed(p, nullptr, settings);
+    update_source_color_controls(p, nullptr, settings);
     return true;
 }
 static bool update_subject_summary(obs_properties_t *p, obs_property_t *, obs_data_t *settings) {
@@ -98,10 +133,11 @@ static bool update_subject_summary(obs_properties_t *p, obs_property_t *, obs_da
     const bool background_receives = obs_data_get_bool(settings, "light_background") ||
         (obs_data_get_bool(settings, "follow_brightness") && obs_data_get_bool(settings, "exposure_background"));
     const bool background_active = selected || (!reason && background_receives);
-    obs_property_set_enabled(obs_properties_get(items, "subject_exposure"), selected);
-    obs_property_set_enabled(obs_properties_get(items, "background_exposure"), background_active);
-    obs_property_set_visible(obs_properties_get(items, "subject_exposure"), selected);
-    obs_property_set_visible(obs_properties_get(items, "background_exposure"), background_active);
+    obs_property_set_enabled(obs_properties_get(p, "subject_exposure"), selected);
+    obs_property_set_enabled(obs_properties_get(p, "background_exposure"), background_active);
+    obs_property_set_visible(obs_properties_get(p, "subject_exposure"), selected);
+    obs_property_set_visible(obs_properties_get(p, "background_exposure"), background_active);
+    obs_property_set_visible(obs_properties_get(p, "subject_balance"), selected || background_active);
     const bool source_selected = *obs_data_get_string(settings, "light_source") != '\0';
     const bool has_light = property_source_available(settings, "light_source");
     obs_property_set_visible(obs_properties_get(p, "reactive_color"), has_light);
@@ -139,7 +175,9 @@ static bool toggle_subject_selection(obs_properties_t *p, obs_property_t *button
     return true;
 }
 static bool add_subject_item_property(obs_scene_t *, obs_sceneitem_t *item, void *data) {
-    if (!strcmp(obs_source_get_unversioned_id(obs_sceneitem_get_source(item)),"glowbox_light_source")) return true;
+    const char *id = obs_source_get_unversioned_id(obs_sceneitem_get_source(item));
+    if (!strcmp(id, "glowbox_light_source") || !strcmp(id, "glowbox_atmosphere"))
+        return true;
     auto key = subject_setting_key(item);
     std::string label = obs_source_get_name(obs_sceneitem_get_source(item));
     const std::string base = label;
@@ -163,13 +201,24 @@ static bool add_subject_item_property(obs_scene_t *, obs_sceneitem_t *item, void
     obs_property_set_modified_callback(property, update_subject_summary);
     return true;
 }
-static bool refresh_subject_items(obs_properties_t *, obs_property_t *, void *data) {
+static bool refresh_subject_items(obs_properties_t *p, obs_property_t *, void *) {
     // The signal can destroy the active button handler synchronously.
     // Returning false prevents OBS from accessing that handler again.
-    obs_source_update_properties((obs_source_t *)data);
+    if (auto *source = static_cast<obs_source_t *>(obs_properties_get_param(p)))
+        obs_source_update_properties(source);
     return false;
 }
 
+static std::string escape_button_label(const char *text) {
+    std::string escaped;
+    if (!text) return escaped;
+    escaped.reserve(std::strlen(text));
+    for (const char *p = text; *p; ++p) {
+        if (*p == '&') escaped.push_back('&');
+        escaped.push_back(*p);
+    }
+    return escaped;
+}
 static bool add_scene_light(obs_properties_t *p, obs_property_t *button, void *) {
     auto *filter=static_cast<obs_source_t *>(obs_properties_get_param(p));
     auto *owner=filter?obs_filter_get_parent(filter):nullptr;
@@ -193,16 +242,33 @@ static bool add_scene_light(obs_properties_t *p, obs_property_t *button, void *)
         transform.scale.x=transform.scale.y=std::max(1.f,obs_source_get_height(owner)*.75f)/512.f;
         obs_sceneitem_set_info2(item,&transform);
         obs_sceneitem_select(item,true);
-        obs_property_set_description(button,"Light Added. Edit It in Sources.");
+        const char *scene_name = obs_source_get_name(owner);
+        const std::string added_label = scene_name && *scene_name
+            ? "Light Added to '" + escape_button_label(scene_name) + "'. Edit It in Sources."
+            : "Light Added. Edit It in Sources.";
+        obs_property_set_description(button, added_label.c_str());
         obs_property_set_enabled(button,false);
     }
     obs_source_release(light);
     return item != nullptr;
 }
 static bool source_option(void *property, obs_source_t *source) {
-    if (!strcmp(obs_source_get_unversioned_id(source),"glowbox_light_source")) return true;
+    if (!source_has_reference_image(source)) return true;
     std::string id = std::string("uuid:") + obs_source_get_uuid(source);
     obs_property_list_add_string((obs_property_t *)property, obs_source_get_name(source), id.c_str());
+    return true;
+}
+static bool reference_changed(obs_properties_t *properties, obs_property_t *, obs_data_t *settings) {
+    auto *status = obs_properties_get(properties, "reference_status");
+    const char *id = obs_data_get_string(settings, "reference_source");
+    auto *source = *id ? acquire_source_reference(id) : nullptr;
+    auto *filter = static_cast<obs_source_t *>(obs_properties_get_param(properties));
+    const gs_color_space preferred[] = {GS_CS_SRGB};
+    const bool available = source_reference_is_safe(source, filter) && obs_source_get_width(source) &&
+                           obs_source_get_height(source) &&
+                           obs_source_get_color_space(source, 1, preferred) == GS_CS_SRGB;
+    obs_source_release(source);
+    obs_property_set_visible(status, *id && !available);
     return true;
 }
 static bool follow_brightness_changed(obs_properties_t *p, obs_property_t *, obs_data_t *s) {
@@ -213,14 +279,8 @@ static bool follow_brightness_changed(obs_properties_t *p, obs_property_t *, obs
 }
 static bool mode_changed(obs_properties_t *p, obs_property_t *, obs_data_t *s) {
     int mode = (int)obs_data_get_int(s, "screen_mode");
-    const char *intensity_help = "Sets the strength of the selected Screen Effect. Use Opacity to fade it.";
-    if (mode == 1)
-        intensity_help = "Sets how strongly Soft Light changes the scene. Use Opacity to fade it.";
-    else if (mode == 2)
-        intensity_help = "Sets how much light spreads through the scene. Use Opacity to fade it.";
-    else if (mode == 3)
-        intensity_help = "Sets glow strength and color saturation. Use Opacity to fade the whole effect.";
-    obs_property_set_long_description(obs_properties_get(p, "screen_intensity"), intensity_help);
+    obs_property_set_long_description(obs_properties_get(p, "screen_intensity"), mode == 1 || mode == 3
+        ? "At zero intensity, a base look remains. Set Screen Effects Opacity to 0 to remove it." : nullptr);
     obs_property_set_visible(obs_properties_get(p, "screen_intensity"), mode != 0);
     obs_property_set_visible(obs_properties_get(p, "screen_opacity"), mode != 0);
     obs_property_set_visible(obs_properties_get(p, "radius"), mode >= 2);
@@ -233,17 +293,24 @@ obs_properties_t *filter_properties(void *data) {
     const unsigned saved_rim = f ? f->rim_ui_state.load(std::memory_order_relaxed) : 7u;
     const int saved_rim_blend = int(saved_rim & 31u);
     auto *p = obs_properties_create();
-    obs_properties_set_param(p, f ? f->source : nullptr, nullptr);
+    const auto retain_source_param = [](obs_properties_t *props, obs_source_t *source) {
+        if (obs_source_t *ref = source ? obs_source_get_ref(source) : nullptr) {
+            obs_properties_set_param(props, ref, [](void *param) {
+                obs_source_release(static_cast<obs_source_t *>(param));
+            });
+        }
+    };
+    retain_source_param(p, f ? f->source : nullptr);
     auto *subject_properties = obs_properties_create();
-    obs_properties_set_param(subject_properties, f ? f->source : nullptr, nullptr);
-    obs_properties_add_group(p, "subjects", "Subject", OBS_GROUP_NORMAL, subject_properties);
+    retain_source_param(subject_properties, f ? f->source : nullptr);
+    obs_properties_add_group(p, "subjects", "Scene Setup", OBS_GROUP_NORMAL, subject_properties);
     auto *parent = f ? obs_filter_get_parent(f->source) : nullptr;
     auto *scene = parent ? obs_scene_from_source(parent) : nullptr;
     obs_properties_add_text(subject_properties, "subject_summary",
                             "No subject selected. All items are background.", OBS_TEXT_INFO);
     if (scene)
-        obs_properties_add_button(subject_properties, "edit_subject", "Select Subject",
-                                  toggle_subject_selection);
+        obs_properties_add_button2(subject_properties, "edit_subject", "Select Subject",
+                                   toggle_subject_selection, nullptr);
     if (scene)
         obs_scene_enum_items(scene, add_subject_item_property, subject_properties);
     obs_properties_add_text(subject_properties, "layer_status", "", OBS_TEXT_INFO);
@@ -251,85 +318,99 @@ obs_properties_t *filter_properties(void *data) {
                             "Select subject items. Everything else is background.", OBS_TEXT_INFO);
     if (f)
         obs_properties_add_button2(subject_properties, "refresh_subjects", "Refresh Scene Items",
-                                   refresh_subject_items, f->source);
+                                   refresh_subject_items, nullptr);
     obs_property_set_visible(obs_properties_get(subject_properties, "subject_help"), false);
     if (f)
         obs_property_set_visible(obs_properties_get(subject_properties, "refresh_subjects"), false);
-    obs_properties_add_float_slider(subject_properties, "subject_exposure", "Subject Exposure", -3, 3,
-                                    .05);
-    obs_properties_add_float_slider(subject_properties, "background_exposure", "Background Exposure", -3,
-                                    3, .05);
-    obs_properties_add_text(subject_properties, "exclusion_help",
-        "To exclude chat or overlays from scene effects, add Glowbox Source Controls to that source.", OBS_TEXT_INFO);
-    auto *depth=obs_properties_add_float_slider(subject_properties,"subject_depth","Subject Depth",0,1,.01);
-    obs_property_set_long_description(depth,"Set subject separation for parallax, lighting and linked shadows. OBS keeps the reference layout.");
-    auto *camera = obs_properties_create();
-    auto *camera_group = obs_properties_add_group(p, "camera", "Camera", OBS_GROUP_NORMAL, camera);
-    // Hidden controls still load saved offsets.
-    obs_property_set_visible(camera_group, false);
-    auto *camera_x=obs_properties_add_float_slider(camera, "camera_x", "Horizontal", -.5, .5, .005);
-    obs_property_set_long_description(camera_x,"Camera offset in scene-height units. Zero keeps the OBS reference view.");
-    auto *camera_y=obs_properties_add_float_slider(camera, "camera_y", "Vertical", -.5, .5, .005);
-    obs_property_set_long_description(camera_y,"Camera offset in scene-height units. Zero keeps the OBS reference view.");
+    auto *depth = obs_properties_add_float_slider(subject_properties, "subject_depth", "Subject Separation", 0, 1, .01);
+    obs_property_set_long_description(depth,
+        "0 places the Subject at the background. 1 brings it toward the camera for particles, lighting and shadows. Its framing stays the same.");
     auto *placed = obs_properties_create();
-    obs_properties_add_group(p,"placed_light","Glowbox Light",OBS_GROUP_NORMAL,placed);
-    obs_properties_add_text(placed,"placed_help","One active light per scene. The topmost usable Glowbox Light in Sources supplies the lighting. Move blends scene lights automatically.",OBS_TEXT_INFO);
-    auto *add_light = obs_properties_add_button(placed,"add_scene_light","Add Light to This Scene",add_scene_light);
-    obs_property_set_enabled(add_light,scene && !scene_light_present(scene));
-    obs_property_set_long_description(add_light,"Create a separate light for this scene. Select it in Sources to edit its look. Reusing an existing source shares its settings across scenes.");
+    obs_properties_add_group(subject_properties, "placed_light", "Glowbox Light", OBS_GROUP_NORMAL, placed);
+    const char *scene_name = scene && parent ? obs_source_get_name(parent) : nullptr;
+    const std::string add_light_label = scene_name && *scene_name
+        ? "Add Light to '" + escape_button_label(scene_name) + "'"
+        : "Add Light to This Scene";
+    auto *add_light =
+        obs_properties_add_button2(placed, "add_scene_light", add_light_label.c_str(), add_scene_light, nullptr);
+    obs_property_set_enabled(add_light, scene && !scene_light_present(scene));
+    auto *screen = obs_properties_create();
+    obs_properties_add_group(p, "screen", "Screen Effects", OBS_GROUP_NORMAL, screen);
+    auto *mode =
+        obs_properties_add_list(screen, "screen_mode", "Effect", OBS_COMBO_TYPE_LIST, OBS_COMBO_FORMAT_INT);
+    obs_property_list_add_int(mode, "None", 0);
+    obs_property_list_add_int(mode, "Soft Light", 1);
+    obs_property_list_add_int(mode, "Diffusion", 2);
+    obs_property_list_add_int(mode, "Glow", 3);
+    obs_property_set_modified_callback(mode, mode_changed);
+    obs_properties_add_float_slider(screen, "screen_intensity", "Intensity", 0, 1, .01);
+    obs_properties_add_float_slider(screen, "screen_opacity", "Opacity", 0, 1, .01);
+    obs_properties_add_float_slider(screen, "radius", "Light Spread", .25, 6, .05);
+    obs_properties_add_float_slider(screen, "threshold", "Highlight Threshold", 0, .99, .01);
+    obs_properties_add_float_slider(screen, "screen_contrast", "Contrast", 0, 1, .01);
+    auto *color = obs_properties_create();
+    obs_properties_add_group(p, "color", "Scene Color", OBS_GROUP_NORMAL, color);
+    obs_properties_add_float_slider(color, "exposure", "Exposure", -3, 3, .05);
+    obs_properties_add_color(color, "color_filter", "Tint");
+    obs_properties_add_float_slider(color, "saturation_adjust", "Saturation", -1, 1, .01);
+    obs_properties_add_float_slider(color, "brightness", "Brightness", -1, 1, .01);
+    obs_properties_add_float_slider(color, "contrast_adjust", "Contrast", -1, 1, .01);
     auto *matching = obs_properties_create();
     obs_properties_add_group(p, "matching", "Color Match", OBS_GROUP_NORMAL, matching);
     auto *reference = obs_properties_add_list(matching, "reference_source", "Match From",
                                               OBS_COMBO_TYPE_LIST, OBS_COMBO_FORMAT_STRING);
     obs_property_list_add_string(reference, "Scene Background", "");
     obs_enum_sources(source_option, reference);
+    obs_property_set_modified_callback(reference, reference_changed);
+    obs_property_set_long_description(reference,
+        "Matches the Subject to the background behind it or to another SDR source. Source Controls can override the amount.");
+    auto *reference_status = obs_properties_add_text(matching, "reference_status",
+        "Reference unavailable or recursive; using Scene Background.", OBS_TEXT_INFO);
+    obs_property_set_visible(reference_status, false);
     obs_properties_add_float_slider(matching, "auto_blend", "Match Amount", 0, 1, .01);
-    obs_property_set_long_description(obs_properties_get(matching, "auto_blend"),
-        "Match subject colors to the reference. 0 leaves colors unchanged. Source Controls can set a separate amount for an individual source.");
+    auto *balance = obs_properties_create();
+    auto *balance_group = obs_properties_add_group(p, "subject_balance", "Layer Exposure", OBS_GROUP_NORMAL, balance);
+    obs_property_set_visible(balance_group, false);
+    obs_properties_add_float_slider(balance, "subject_exposure", "Subject Exposure", -3, 3,
+                                    .05);
+    obs_properties_add_float_slider(balance, "background_exposure", "Background Exposure", -3,
+                                    3, .05);
+    auto *camera = obs_properties_create();
+    auto *camera_group = obs_properties_add_group(p, "camera", "Camera", OBS_GROUP_NORMAL, camera);
+    // Hidden controls still load saved offsets.
+    obs_property_set_visible(camera_group, false);
+    obs_properties_add_float_slider(camera, "camera_x", "Horizontal", -.5, .5, .005);
+    obs_properties_add_float_slider(camera, "camera_y", "Vertical", -.5, .5, .005);
     auto *reactive = obs_properties_create();
     obs_properties_add_group(p, "reactive", "Reactive Lighting", OBS_GROUP_NORMAL, reactive);
     auto *light_source = obs_properties_add_list(reactive, "light_source", "React To",
                                                 OBS_COMBO_TYPE_LIST, OBS_COMBO_FORMAT_STRING);
     obs_property_list_add_string(light_source, "Off", "");
     obs_enum_sources(source_option, light_source);
+    obs_property_set_long_description(light_source,
+        "Supplies color and brightness for reactive lighting. Rim Light and Drop Shadow can use the same color through Source Color Amount.");
     obs_property_set_modified_callback(light_source, update_subject_summary);
-    auto *smoothing = obs_properties_add_int_slider(reactive, "reactive_smoothing", "Response Smoothing", 0, 100, 1);
-    obs_property_set_long_description(smoothing,
-        "Smooth changes in color and automatic brightness. Zero responds immediately. Higher values respond more slowly and soften brief flashes. Default: 25.");
     auto *colored = obs_properties_create();
     obs_properties_add_group(reactive, "reactive_color", "Colored Light", OBS_GROUP_NORMAL, colored);
-    auto *strength = obs_properties_add_float_slider(colored, "light_strength", "Color Strength", 0, 4, .05);
-    obs_property_set_long_description(strength,
-        "Add color from the light source while keeping surface shading. With Follow Source Brightness off, a small brightness lift remains. Turn it on to set limits for the complete reaction.");
+    obs_properties_add_float_slider(colored, "light_strength", "Color Strength", 0, 4, .05);
     auto *light_background = obs_properties_add_bool(colored, "light_background", "Also Color the Background");
     obs_property_set_modified_callback(light_background, update_subject_summary);
-    obs_property_set_long_description(light_background,
-        "Let background items receive colored light too. This does not adjust their exposure. Excluded sources keep their selected treatment.");
     auto *brightness = obs_properties_create();
     auto *follow_brightness = obs_properties_add_group(reactive, "follow_brightness", "Follow Source Brightness", OBS_GROUP_CHECKABLE, brightness);
     obs_property_set_modified_callback(follow_brightness, follow_brightness_changed);
-    obs_property_set_long_description(follow_brightness,
-        "Bright sources brighten receiving items; dark sources dim them. Your existing scene and manual exposure are the starting point. The limits apply to the complete reactive-lighting change.");
     auto *darken = obs_properties_add_float_slider(brightness, "follow_darken", "Maximum Darkening", 0, 2, .01);
     auto *brighten = obs_properties_add_float_slider(brightness, "follow_brighten", "Maximum Brightening", 0, 1, .01);
     obs_property_float_set_suffix(darken, " stops");
     obs_property_float_set_suffix(brighten, " stops");
-    obs_property_set_long_description(darken,
-        "Limit how much reactive lighting can darken the finished scene. Zero prevents darkening. One stop halves exposure.");
-    obs_property_set_long_description(brighten,
-        "Limit how much reactive lighting can brighten the finished scene, including its colored light. Zero prevents brightening. One stop doubles exposure. Existing Rim Light, Glowbox Light and Screen Effects keep their own settings.");
     obs_property_set_visible(darken, false);
     obs_property_set_visible(brighten, false);
     auto *exposure_background = obs_properties_add_bool(brightness, "exposure_background", "Also Adjust Background Brightness");
     obs_property_set_modified_callback(exposure_background, update_subject_summary);
-    obs_property_set_long_description(exposure_background,
-        "Apply the same automatic exposure change to subject and background, around their manual settings. Excluded sources keep their selected treatment.");
     obs_property_set_visible(exposure_background, false);
-    obs_property_set_long_description(light_source,
-        "Choose the source that drives color and brightness. Its position and size in the scene guide the color spread. Select receiving items in Select Subject, or enable a background option. Choosing a light source does not exclude it from effects.");
     auto *light_status = obs_properties_add_text(reactive, "light_status",
         "Select subject items or enable a background option to receive light.", OBS_TEXT_INFO);
     obs_property_set_visible(light_status, false);
+    obs_properties_add_int_slider(reactive, "reactive_smoothing", "Response Smoothing", 0, 100, 1);
     auto *rim = obs_properties_create();
     auto *rim_toggle = obs_properties_add_group(p, "rim_enabled", "Rim Light", OBS_GROUP_CHECKABLE, rim);
     obs_property_set_modified_callback(rim_toggle, effect_enabled_changed);
@@ -338,14 +419,6 @@ obs_properties_t *filter_properties(void *data) {
     const char *rim_types[] = {"One Side, Soft", "Two Sides, Soft", "One Side, Sharp", "Two Sides, Sharp"};
     for (int i = 0; i < 4; ++i)
         obs_property_list_add_int(rim_type, rim_types[i], i);
-    obs_properties_add_color(rim, "rim_color", "Color");
-    obs_properties_add_float_slider(rim, "rim_size", "Rim Width", 0, 1, .01);
-    obs_properties_add_float_slider(rim, "rim_brightness", "Brightness Boost", 0, 10, .05);
-    // Keep saved nonzero grading values editable.
-    obs_property_t *surface_contrast = nullptr;
-    if (saved_rim & 32u)
-        surface_contrast = obs_properties_add_float_slider(rim, "rim_contrast", "Surface Contrast (Saved)",
-                                                           0, 1, .01);
     auto *follow=obs_properties_add_list(rim,"rim_follow_light","Link To", OBS_COMBO_TYPE_LIST, OBS_COMBO_FORMAT_INT);
     obs_property_list_add_int(follow,"Manual",0);
     obs_property_list_add_int(follow,"Reactive Source",1);
@@ -353,11 +426,24 @@ obs_properties_t *filter_properties(void *data) {
     obs_property_set_modified_callback(follow,rim_direction_changed);
     obs_property_set_modified_callback(rim_type,rim_direction_changed);
     obs_property_set_long_description(follow,
-        "Aim a one-sided rim toward the chosen light. Glowbox Light supplies its position and direction. Spotlight also supplies its edge color. "
-        "Your manual Angle and Color stay saved. If the light is unavailable, the manual settings are used.");
+        "Aims a one-sided rim toward the chosen light.");
     obs_properties_add_text(rim, "rim_link_status", "", OBS_TEXT_INFO);
     obs_properties_add_float_slider(rim, "rim_angle", "Angle", -180, 180, 1);
     obs_properties_add_float_slider(rim, "rim_opacity", "Opacity", 0, 1, .01);
+    obs_properties_add_float_slider(rim, "rim_size", "Rim Width", 0, 1, .01);
+    auto *rim_ignore_borders = obs_properties_add_bool(rim, "rim_ignore_borders", "Ignore Source Borders");
+    obs_property_set_long_description(rim_ignore_borders,
+        "Removes the straight rim along a cropped edge, such as where a webcam cuts off a character at the waist.");
+    obs_properties_add_float_slider(rim, "rim_brightness", "Brightness Boost", 0, 10, .05);
+    // Keep saved nonzero grading values editable.
+    obs_property_t *surface_contrast = nullptr;
+    if (saved_rim & 32u)
+        surface_contrast = obs_properties_add_float_slider(rim, "rim_contrast", "Surface Contrast (Saved)",
+                                                           0, 1, .01);
+    obs_properties_add_color(rim, "rim_color", "Color");
+    auto *rim_source_color = obs_properties_add_float_slider(rim, "rim_source_color", "Source Color Amount", 0, 1, .01);
+    obs_property_set_modified_callback(rim_source_color, update_source_color_controls);
+    obs_properties_add_float_slider(rim, "rim_source_saturation", "Source Color Saturation", 0, 2, .01);
     auto *rim_blend =
         obs_properties_add_list(rim, "rim_blend", "Blend Mode", OBS_COMBO_TYPE_LIST, OBS_COMBO_FORMAT_INT);
     const char *rim_blends[] = {"Normal",     "Darken",     "Multiply",    "Color Burn",   "Linear Burn",
@@ -373,9 +459,6 @@ obs_properties_t *filter_properties(void *data) {
         std::string saved_label = std::string(rim_blends[saved_rim_blend]) + " (Saved)";
         obs_property_list_add_int(rim_blend, saved_label.c_str(), saved_rim_blend);
     }
-    obs_property_set_long_description(rim_blend,
-        "Screen gently brightens. Add gives stronger light. Soft Light and Overlay change contrast. "
-        "Normal blends in the rim color. Existing saved modes keep their original behavior.");
     auto *shadow = obs_properties_create();
     auto *shadow_toggle = obs_properties_add_group(p,"shadow_enabled","Drop Shadow",OBS_GROUP_CHECKABLE,shadow);
     obs_property_set_modified_callback(shadow_toggle,effect_enabled_changed);
@@ -385,69 +468,29 @@ obs_properties_t *filter_properties(void *data) {
     obs_property_list_add_int(shadow_follow,"Glowbox Light",1);
     obs_properties_add_text(shadow,"shadow_link_status","",OBS_TEXT_INFO);
     obs_properties_add_float_slider(shadow,"shadow_opacity","Opacity",0,1,.01);
-    obs_properties_add_float_slider(shadow,"shadow_size","Shadow Scale",.5,2,.01);
     auto *shadow_soft=obs_properties_add_float_slider(shadow,"shadow_softness","Softness",0,1,.01);
-    obs_property_set_long_description(shadow_soft,"When following Spotlight, a wider light source gives a softer shadow as Depth increases. The shadow stays tight at the background. In manual mode this sets blur directly.");
+    obs_property_set_long_description(shadow_soft,
+        "In Manual mode this sets blur directly. When linked to a light, increasing Subject Separation also softens the shadow.");
+    obs_properties_add_float_slider(shadow,"shadow_size","Shadow Scale",.5,2,.01);
     obs_properties_add_float_slider(shadow,"shadow_distance","Distance",0,.3,.001);
     obs_properties_add_float_slider(shadow,"shadow_angle","Angle",-180,180,1);
-    obs_property_set_long_description(shadow_follow,"Glowbox Light links the shadow projection to Subject Depth. Depth sets its size; Softness and Opacity remain adjustable. Size, Distance and Angle stay saved for the manual shadow, used when set to Manual or no light is available.");
-    auto *color = obs_properties_create();
-    obs_properties_add_group(p, "color", "Scene Color", OBS_GROUP_NORMAL, color);
-    obs_properties_add_float_slider(color, "exposure", "Exposure", -3, 3, .05);
-    obs_properties_add_color(color, "color_filter", "Tint");
-    obs_properties_add_float_slider(color, "saturation_adjust", "Saturation", -1, 1, .01);
-    obs_properties_add_float_slider(color, "brightness", "Brightness", -1, 1, .01);
-    obs_properties_add_float_slider(color, "contrast_adjust", "Contrast", -1, 1, .01);
-    auto *screen = obs_properties_create();
-    obs_properties_add_group(p, "screen", "Screen Effects", OBS_GROUP_NORMAL, screen);
-    auto *mode =
-        obs_properties_add_list(screen, "screen_mode", "Effect", OBS_COMBO_TYPE_LIST, OBS_COMBO_FORMAT_INT);
-    obs_property_list_add_int(mode, "None", 0);
-    obs_property_list_add_int(mode, "Soft Light", 1);
-    obs_property_list_add_int(mode, "Diffusion", 2);
-    obs_property_list_add_int(mode, "Glow", 3);
-    obs_property_set_modified_callback(mode, mode_changed);
-    obs_properties_add_float_slider(screen, "screen_intensity", "Intensity", 0, 1, .01);
-    obs_properties_add_float_slider(screen, "screen_opacity", "Opacity", 0, 1, .01);
-    obs_properties_add_float_slider(screen, "radius", "Light Spread", .25, 6, .05);
-    obs_properties_add_float_slider(screen, "threshold", "Highlight Threshold", 0, .99, .01);
-    obs_properties_add_float_slider(screen, "screen_contrast", "Contrast", 0, 1, .01);
-    obs_property_set_long_description(
-        mode, "Soft Light changes contrast. Diffusion spreads light. Glow adds halos around highlights.");
-    obs_property_set_long_description(obs_properties_get(screen, "screen_opacity"),
-                                      "Fades the selected Screen Effect. Zero removes it; other effects stay active.");
-    obs_property_set_long_description(obs_properties_get(screen, "screen_intensity"),
-                                      "Sets the strength of the selected Screen Effect. Use Opacity to fade it.");
-    obs_property_set_long_description(obs_properties_get(screen, "threshold"),
-                                      "Lower values let more of the scene contribute to Glow.");
-    obs_property_set_long_description(obs_properties_get(screen, "screen_contrast"),
-                                      "Adds contrast to Diffusion. Keep at zero for lightening only.");
-    obs_property_set_long_description(reference,
-                                      "Scene Background uses the background colors. Choose a source to use its colors instead. Color Match adjusts color; Reactive Lighting adds light.");
-    obs_property_set_long_description(
-        obs_properties_get(rim, "rim_type"),
-        "Soft fades gradually into the subject. Sharp creates a harder edge. One Side follows Angle.");
-    obs_property_set_long_description(obs_properties_get(rim, "rim_size"),
-        "Sets how far the rim reaches into the subject.");
-    obs_property_set_long_description(obs_properties_get(rim, "rim_brightness"),
-        "Boosts the rim light before blending. Zero adds no boost; it does not turn the rim off. "
-        "Bright colors can reach the output limit. Use Opacity to fade the rim.");
-    obs_property_set_long_description(obs_properties_get(rim, "rim_opacity"),
-        "Fades the manual and reactive rim. Zero turns off the rim treatment, including any saved surface adjustment.");
+    auto *shadow_source_color = obs_properties_add_float_slider(shadow, "shadow_source_color", "Source Color Amount", 0, 1, .01);
+    obs_property_set_modified_callback(shadow_source_color, update_source_color_controls);
+    obs_properties_add_float_slider(shadow, "shadow_source_saturation", "Source Color Saturation", 0, 1, .01);
     if (surface_contrast)
         obs_property_set_long_description(surface_contrast,
-            "Retains this scene's earlier surface adjustment. Set to zero to remove it. "
-            "Use Scene Color for new contrast adjustments.");
+            "This scene has a saved rim contrast adjustment. Set it to 0 to clear it.");
     obs_property_set_long_description(obs_properties_get(subject_properties, "edit_subject"),
-                                      "Groups and nested scenes are selected as whole items. OBS source "
-                                      "order still controls what appears in front.");
-    obs_property_set_enabled(obs_properties_get(subject_properties, "subject_exposure"), false);
-    obs_property_set_enabled(obs_properties_get(subject_properties, "background_exposure"), false);
-    obs_property_set_visible(obs_properties_get(subject_properties, "subject_exposure"), false);
-    obs_property_set_visible(obs_properties_get(subject_properties, "background_exposure"), false);
+        "Groups and nested scenes select as whole items. OBS source order still controls what sits in front.");
+    obs_property_set_enabled(obs_properties_get(p, "subject_exposure"), false);
+    obs_property_set_enabled(obs_properties_get(p, "background_exposure"), false);
+    obs_property_set_visible(obs_properties_get(p, "subject_exposure"), false);
+    obs_property_set_visible(obs_properties_get(p, "background_exposure"), false);
     for (const char *key : {"subject_exposure", "background_exposure", "exposure"}) exposure_units(p, key);
-    obs_property_set_long_description(obs_properties_get(color, "saturation_adjust"), "0 keeps the current saturation. -1 removes color; positive values strengthen it.");
-    obs_property_set_long_description(obs_properties_get(color, "brightness"), "Lift or lower pixel values. Use Exposure for overall light level. 0 leaves brightness unchanged.");
+    obs_property_set_long_description(obs_properties_get(balance, "subject_exposure"),
+        "0 keeps the original brightness. Adding Compositor directly starts the Subject at -1 stop. Adding it from Atmosphere starts it at 0.");
+    obs_property_set_long_description(obs_properties_get(screen, "radius"),
+        "Wider spread uses more GPU time, especially on larger canvases.");
     if (f) {
         auto *settings = obs_source_get_settings(f->source);
         add_missing_source_choice(reference,settings,"reference_source");
@@ -455,9 +498,8 @@ obs_properties_t *filter_properties(void *data) {
         update_subject_summary(p, nullptr, settings);
         follow_brightness_changed(p, nullptr, settings);
         mode_changed(p, nullptr, settings);
+        reference_changed(p, nullptr, settings);
         effect_enabled_changed(p, rim_toggle, settings);
-
-
         obs_data_release(settings);
     }
     add_glowbox_footer(p);

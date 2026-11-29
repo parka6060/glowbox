@@ -1,5 +1,6 @@
-#include "effects/leaf_canopy.hpp"
 #include "compositor/compositor.hpp"
+#include "compositor/compositor_graphics.hpp"
+#include "effects/leaf_canopy.hpp"
 #include <array>
 #include <condition_variable>
 #include <deque>
@@ -328,6 +329,20 @@ struct LeafCanopy {
     double change_time = 0;
     gs_texture_t *history[2] = {};
     gs_texrender_t *blended[2] = {};
+    gs_effect_t *cached_effect = nullptr;
+    gs_eparam_t *canopy_window_param = nullptr;
+    gs_eparam_t *canopy_scale_param = nullptr;
+    gs_eparam_t *canopy_angle_param = nullptr;
+    gs_eparam_t *canopy_clock_param = nullptr;
+    gs_eparam_t *canopy_sway_param = nullptr;
+    gs_eparam_t *canopy_flutter_param = nullptr;
+    gs_eparam_t *canopy_depth_param = nullptr;
+    gs_eparam_t *canopy_input_param = nullptr;
+    gs_eparam_t *canopy_lod_param = nullptr;
+    gs_eparam_t *canopy_blend_param = nullptr;
+    gs_eparam_t *canopy_previous_window_param = nullptr;
+    gs_eparam_t *canopy_previous_param = nullptr;
+    gs_eparam_t *canopy_mip_param[8] = {};
 };
 std::shared_ptr<CanopyJob> request_canopy(obs_data_t *s) {
     float v[5];
@@ -340,12 +355,15 @@ bool same_canopy(const Compositor *a, const Compositor *b) {
     return key(a) == key(b);
 }
 void prepare_leaf_canopy(Compositor *f) {
-    if (f->lighting.light_pattern != 1 || f->lighting.light_opacity <= 0 ||
-        (f->lighting.spotlight_surface <= 0 && f->lighting.rays_amount <= 0))
+    if (f->lighting.light_pattern != 1 || f->lighting.pattern_amount <= 0 || f->lighting.light_opacity <= 0 ||
+        (f->lighting.spotlight_surface <= 0 && f->lighting.rays_amount <= 0)) {
+        destroy_leaf_canopy(f);
         return;
+    }
     if (!f->leaf_canopy)
         f->leaf_canopy = new LeafCanopy;
     auto &c = *f->leaf_canopy;
+    bool geometry_changed = false;
     Key wanted = key(f);
     if (!c.requested || c.requested->config != wanted)
         c.requested = jobs.request(wanted);
@@ -378,6 +396,7 @@ void prepare_leaf_canopy(Compositor *f) {
             c.mesh = next;
             c.indices = indices;
             c.current = c.requested;
+            geometry_changed = true;
             c.last_time = -999;
             blog(LOG_DEBUG, "[Glowbox] Canopy: %u leaves, %zu vertices, %.2f ms CPU generation",
                  c.current->mesh.leaves, c.current->mesh.points.size(), c.current->mesh.ms);
@@ -386,26 +405,48 @@ void prepare_leaf_canopy(Compositor *f) {
     if (!c.mesh)
         return;
     const vec4 window = canopy_window(f);
-    const bool same_window = window.x == c.window.x && window.y == c.window.y && window.z == c.window.z;
+    const bool same_window = window.x == c.window.x && window.y == c.window.y &&
+                             window.z == c.window.z && window.w == c.window.w;
     const float time =
         (float)(light_animation_seconds() * f->lighting.leaf_speed + f->lighting.leaf_time_offset);
-    if (c.ready && same_window && !c.blending && time == c.last_time &&
+    const bool moving = f->lighting.leaf_sway > 0 || f->lighting.leaf_shimmer > 0;
+    if (c.ready && !geometry_changed && same_window && !c.blending && (!moving || time == c.last_time) &&
         c.last_sway == f->lighting.leaf_sway && c.last_flutter == f->lighting.leaf_shimmer &&
         c.last_softness == f->lighting.leaf_softness && c.last_depth == f->lighting.leaf_depth &&
         c.last_scale == f->lighting.canopy_scale && c.last_rotation == f->lighting.canopy_rotation)
         return;
     auto *e = f->effect;
-    auto param = [&](const char *name) { return gs_effect_get_param_by_name(e, name); };
     if (!gs_effect_get_technique(e, "CanopyGeometry"))
         return;
+    static constexpr const char *mip_names[8] = {
+        "canopy_mip0", "canopy_mip1", "canopy_mip2", "canopy_mip3",
+        "canopy_mip4", "canopy_mip5", "canopy_mip6", "canopy_mip7",
+    };
+    if (c.cached_effect != e) {
+        c.cached_effect = e;
+        c.canopy_window_param = gs_effect_get_param_by_name(e, "canopy_window");
+        c.canopy_scale_param = gs_effect_get_param_by_name(e, "canopy_scale");
+        c.canopy_angle_param = gs_effect_get_param_by_name(e, "canopy_angle");
+        c.canopy_clock_param = gs_effect_get_param_by_name(e, "canopy_clock");
+        c.canopy_sway_param = gs_effect_get_param_by_name(e, "canopy_sway");
+        c.canopy_flutter_param = gs_effect_get_param_by_name(e, "canopy_flutter");
+        c.canopy_depth_param = gs_effect_get_param_by_name(e, "canopy_depth");
+        c.canopy_input_param = gs_effect_get_param_by_name(e, "canopy_input");
+        c.canopy_lod_param = gs_effect_get_param_by_name(e, "canopy_lod");
+        c.canopy_blend_param = gs_effect_get_param_by_name(e, "canopy_blend");
+        c.canopy_previous_window_param = gs_effect_get_param_by_name(e, "canopy_previous_window");
+        c.canopy_previous_param = gs_effect_get_param_by_name(e, "canopy_previous");
+        for (int i = 0; i < 8; ++i)
+            c.canopy_mip_param[i] = gs_effect_get_param_by_name(e, mip_names[i]);
+    }
     c.window = window;
-    gs_effect_set_vec4(param("canopy_window"), &c.window);
-    gs_effect_set_float(param("canopy_scale"), f->lighting.canopy_scale);
-    gs_effect_set_float(param("canopy_angle"), f->lighting.canopy_rotation * .01745329252f);
-    gs_effect_set_float(param("canopy_clock"), time);
-    gs_effect_set_float(param("canopy_sway"), f->lighting.leaf_sway);
-    gs_effect_set_float(param("canopy_flutter"), f->lighting.leaf_shimmer);
-    gs_effect_set_float(param("canopy_depth"), f->lighting.leaf_depth);
+    gs_effect_set_vec4(c.canopy_window_param, &c.window);
+    gs_effect_set_float(c.canopy_scale_param, f->lighting.canopy_scale);
+    gs_effect_set_float(c.canopy_angle_param, f->lighting.canopy_rotation * .01745329252f);
+    gs_effect_set_float(c.canopy_clock_param, time);
+    gs_effect_set_float(c.canopy_sway_param, f->lighting.leaf_sway);
+    gs_effect_set_float(c.canopy_flutter_param, f->lighting.leaf_shimmer);
+    gs_effect_set_float(c.canopy_depth_param, f->lighting.leaf_depth);
     const bool srgb = gs_framebuffer_srgb_enabled();
     gs_enable_framebuffer_srgb(false);
     gs_blend_state_push();
@@ -422,6 +463,8 @@ void prepare_leaf_canopy(Compositor *f) {
     };
     bool ok = begin(c.mips[0], field_size);
     if (ok) {
+        const gs_cull_mode prev_cull = gs_get_cull_mode();
+        gs_set_cull_mode(GS_NEITHER);
         gs_blend_op(GS_BLEND_OP_MAX);
         gs_blend_function(GS_BLEND_ONE, GS_BLEND_ONE);
         gs_load_vertexbuffer(c.mesh);
@@ -430,12 +473,13 @@ void prepare_leaf_canopy(Compositor *f) {
             gs_draw(GS_TRIS, 0, 0);
         gs_load_vertexbuffer(nullptr);
         gs_load_indexbuffer(nullptr);
+        gs_set_cull_mode(prev_cull);
         gs_texrender_end(c.mips[0]);
     }
     gs_blend_op(GS_BLEND_OP_ADD);
     gs_blend_function(GS_BLEND_ONE, GS_BLEND_ZERO);
     for (int i = 1; ok && i < 8; ++i) {
-        gs_effect_set_texture(param("canopy_input"), gs_texrender_get_texture(c.mips[i - 1]));
+        gs_effect_set_texture(c.canopy_input_param, gs_texrender_get_texture(c.mips[i - 1]));
         ok = begin(c.mips[i], field_size >> i);
         if (ok) {
             while (gs_effect_loop(e, "CanopyDownsample"))
@@ -443,17 +487,16 @@ void prepare_leaf_canopy(Compositor *f) {
             gs_texrender_end(c.mips[i]);
         }
     }
-    for (int i = 0; ok && i < 8; ++i) {
-        const auto name = std::string("canopy_mip") + std::to_string(i);
-        gs_effect_set_texture(param(name.c_str()), gs_texrender_get_texture(c.mips[i]));
-    }
     float s = f->lighting.leaf_softness, d = f->lighting.leaf_depth;
     const float base = .6f + s * 3.4f - std::log2(c.window.z);
     auto resolve = [&](gs_texrender_t *&target, unsigned size, float extra) {
+        // OBS resets effect parameters at technique end, bind every pass before drawing.
+        for (int i = 0; i < 8; ++i)
+            gs_effect_set_texture(c.canopy_mip_param[i], gs_texrender_get_texture(c.mips[i]));
         vec4 lod = {std::clamp(base + extra, 0.f, 7.f), std::clamp(base + extra + d * 1.1f, 0.f, 7.f),
                     std::clamp(base + extra + d * 2.1f, 0.f, 7.f),
                     std::clamp(base + extra + d * 2.9f, 0.f, 7.f)};
-        gs_effect_set_vec4(param("canopy_lod"), &lod);
+        gs_effect_set_vec4(c.canopy_lod_param, &lod);
         if (!begin(target, size))
             return false;
         while (gs_effect_loop(e, "CanopyResolve"))
@@ -466,11 +509,12 @@ void prepare_leaf_canopy(Compositor *f) {
     if (ok && c.blending) {
         float t = (float)std::clamp((light_animation_seconds() - c.change_time) / .18, 0., 1.);
         t = t * t * (3 - 2 * t);
-        gs_effect_set_float(param("canopy_blend"), t);
-        gs_effect_set_vec4(param("canopy_previous_window"), &c.history_window);
         for (int i = 0; ok && i < 2; ++i) {
-            gs_effect_set_texture(param("canopy_input"), gs_texrender_get_texture(i ? c.wide : c.fine));
-            gs_effect_set_texture(param("canopy_previous"), c.history[i]);
+            gs_effect_set_vec4(c.canopy_window_param, &c.window);
+            gs_effect_set_float(c.canopy_blend_param, t);
+            gs_effect_set_vec4(c.canopy_previous_window_param, &c.history_window);
+            gs_effect_set_texture(c.canopy_input_param, gs_texrender_get_texture(i ? c.wide : c.fine));
+            gs_effect_set_texture(c.canopy_previous_param, c.history[i]);
             ok = begin(c.blended[i], i ? broad_size : 768);
             if (ok) {
                 while (gs_effect_loop(e, "CanopyBlend"))
@@ -495,19 +539,21 @@ void prepare_leaf_canopy(Compositor *f) {
     }
 }
 void bind_leaf_canopy(const Compositor *f, gs_effect_t *e, gs_texture_t *fallback) {
+    const auto *p = cached_effect_params(f, e);
+    if (!p) return;
     const auto *c = f->leaf_canopy;
     bool ready = c && c->ready;
-    gs_effect_set_texture(gs_effect_get_param_by_name(e, "leaf_canopy"),
+    gs_effect_set_texture(p->leaf_canopy,
                           ready ? gs_texrender_get_texture(c->blending ? c->blended[0] : c->fine) : fallback);
-    gs_effect_set_texture(gs_effect_get_param_by_name(e, "leaf_canopy_soft"),
+    gs_effect_set_texture(p->leaf_canopy_soft,
                           ready ? gs_texrender_get_texture(c->blending ? c->blended[1] : c->wide) : fallback);
     const vec4 window = ready ? c->window : vec4{0, 0, 1, 1};
-    gs_effect_set_vec4(gs_effect_get_param_by_name(e, "leaf_window"), &window);
-    gs_effect_set_float(gs_effect_get_param_by_name(e, "light_pattern"), f->lighting.light_pattern);
-    if (f->lighting.light_pattern == 1 && !ready) {
-        gs_effect_set_float(gs_effect_get_param_by_name(e, "spotlight_amount"), 0);
-        gs_effect_set_float(gs_effect_get_param_by_name(e, "rays_amount"), 0);
-        gs_effect_set_float(gs_effect_get_param_by_name(e, "light_opacity"), 0);
+    gs_effect_set_vec4(p->leaf_window, &window);
+    gs_effect_set_float(p->light_pattern, f->lighting.light_pattern);
+    if (f->lighting.light_pattern == 1 && f->lighting.pattern_amount > 0 && !ready) {
+        gs_effect_set_float(p->spotlight_amount, 0);
+        gs_effect_set_float(p->rays_amount, 0);
+        gs_effect_set_float(p->light_opacity, 0);
     }
 }
 void destroy_leaf_canopy(Compositor *f) {

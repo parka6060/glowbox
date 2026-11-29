@@ -11,12 +11,17 @@
 #include <atomic>
 #include <cmath>
 #include <cstring>
+#include <mutex>
 #include <string>
+#include <string_view>
+#include <unordered_map>
 #include <vector>
 
 namespace glowbox {
 struct NativeRenderer;
 struct LeafCanopy;
+struct Atmosphere;
+struct AtmosphereMorphOverride;
 
 struct Compositor;
 enum class LayerCaptureMode : int {
@@ -25,9 +30,10 @@ enum class LayerCaptureMode : int {
     ProtectionCoverage = 2,
     LightingCoverage = 3,
     SubjectCoverage = 4,
+    AtmosphereCoverage = 5,
 };
 inline bool is_coverage_capture(LayerCaptureMode mode) {
-    return mode == LayerCaptureMode::ProtectionCoverage || mode == LayerCaptureMode::LightingCoverage;
+    return mode == LayerCaptureMode::ProtectionCoverage || mode == LayerCaptureMode::LightingCoverage || mode == LayerCaptureMode::AtmosphereCoverage;
 }
 struct LayerView {
     obs_source_t *original = nullptr;
@@ -35,14 +41,17 @@ struct LayerView {
     obs_source_t *capture_filter = nullptr; // Scoped replay hook, never owns this filter.
     obs_source_t *capture_input =
         nullptr;                   // borrowed for replay, original is the retained source
+    obs_source_t *coverage_input = nullptr; // owns the private group subset
     bool viewport_capture = false; // Scoped whole-group replay in the caller's exact viewport.
     gs_texrender_t *capture = nullptr;
     gs_effect_t *effect = nullptr;
     gs_texture_t *color_sample_texture = nullptr;
-    float exposure_gain = 1, color_match_amount = 0, offset_x = 0, offset_y = 0;
+    float color_match_amount = 0, offset_x = 0, offset_y = 0;
     bool skip = false, rendering = false, mask = false, is_treated_subject = false;
     bool is_subject_plane = false;
     bool mask_capture_failed = false;
+    bool rim_replay_matrix_valid = false;
+    matrix4 rim_replay_matrix = {};
     SourceProtection protection = SourceProtection::None;
     SourcePolicy treatment;
     Compositor *owner = nullptr;
@@ -133,6 +142,8 @@ struct Compositor {
     bool scene_capture_project_view = false;
     NativeRenderer *native = nullptr;
     LeafCanopy *leaf_canopy = nullptr;
+    Atmosphere *atmosphere = nullptr;
+    const AtmosphereMorphOverride *atmosphere_morph = nullptr;
 
     uint64_t renderer_retry_after_ns = 0; // Render-thread retry backoff after failed initialization.
     // Saved rim choice and legacy contrast visibility, read by the properties UI.
@@ -144,11 +155,13 @@ struct Compositor {
     bool rim_boundary_ready = false;
     vec4 rim_boundary_uv = {1, 1, 0, 0};
     bool rim_enabled = false;
+    bool rim_ignore_borders = false;
     bool rim_follow_source = false, rim_follow_ready = false;
     float rim_follow_angle = 0;
     int rim_type = 0, rim_blend = 7;
     float rim_size = .5f, rim_brightness = 0, rim_contrast = 0, rim_angle = 0, rim_opacity = 1;
     vec4 rim_color = {};
+    float rim_source_color = 0, rim_source_saturation = 1.5f;
     obs_scene_t *mirror = nullptr, *background_mirror = nullptr, *mask_mirror = nullptr;
     obs_scene_t *protected_mirror = nullptr, *protection_mask_mirror = nullptr;
     obs_scene_t *lighting_mask_mirror = nullptr;
@@ -164,31 +177,164 @@ struct Compositor {
     std::string reactive_source_id;
     float reactive_strength = 0, reactive_elapsed = 1.f / 60.f;
     bool reactive_ready = false, reactive_background = false;
+    bool reactive_lighting_active = false;
     int reactive_index = 0;
     ReactiveGeometry reactive_geometry;
     bool reactive_geometry_override = false, reactive_spatial_ready = false;
     gs_texrender_t *reactive_spatial[2] = {};
     gs_texrender_t *reactive_capture = nullptr, *reactive_history[2] = {}, *reactive_treatment = nullptr;
+    gs_texrender_t *source_color_history[2] = {};
+    bool source_color_ready = false;
+    int source_color_index = 0;
     gs_texture_t *subject_texture = nullptr;
     std::vector<MirrorItem> items;
+    mutable std::mutex settings_mutex;
     obs_data_t *layer_settings = nullptr;
     float subject_exposure_gain = 1, background_exposure_gain = 1;
     bool layered = false, rendering_layers = false, wants_layers = false;
+    std::atomic<bool> authored_wants_layers{false};
+    bool scene_capture_discovering = false;
     bool mask_failure_logged = false, sample_failure_logged = false;
     obs_source_t *source = nullptr;
     gs_effect_t *effect = nullptr;
+    gs_effect_t *parameter_effect = nullptr;
+    std::unordered_map<std::string_view, gs_eparam_t *> parameters; // names and handles belong to parameter_effect
+#define GLOWBOX_COMMON_EFFECT_PARAMS(X) \
+    X(atmosphere_has_participation) \
+    X(atmosphere_participation) \
+    X(spotlight_shadow_field_ready) \
+    X(spotlight_shadow_field) \
+    X(spotlight_amount) \
+    X(spotlight_surface) \
+    X(rays_detail) \
+    X(scene_light_type) \
+    X(ray_width) \
+    X(leaf_shadow_variation) \
+    X(leaf_bottom_fade) \
+    X(leaf_variation) \
+    X(leaf_shadow_level) \
+    X(leaf_edge_amount) \
+    X(pattern_size) \
+    X(pattern_amount) \
+    X(motion_drift) \
+    X(motion_opposing) \
+    X(motion_fading) \
+    X(light_coverage) \
+    X(light_opacity) \
+    X(light_energy) \
+    X(ray_time) \
+    X(light_travel) \
+    X(rays_amount) \
+    X(rays_field) \
+    X(subject_depth) \
+    X(scene_view_offset) \
+    X(spotlight_plane_scale) \
+    X(shadow_scale) \
+    X(shadow_softness) \
+    X(shadow_follow) \
+    X(shadow_offset) \
+    X(shadow_pivot) \
+    X(spotlight_position) \
+    X(spotlight_canvas) \
+    X(spotlight_size) \
+    X(spotlight_emitter) \
+    X(spotlight_axis) \
+    X(spotlight_height) \
+    X(spotlight_falloff) \
+    X(spotlight_source_overrides) \
+    X(spotlight_source_mask) \
+    X(spotlight_softness) \
+    X(spotlight_brightness) \
+    X(spotlight_darkness) \
+    X(leaf_shadow_color) \
+    X(leaf_tint) \
+    X(spotlight_edge_color) \
+    X(spotlight_light_color) \
+    X(spotlight_has_subject) \
+    X(spotlight_mask) \
+    X(spotlight_shadow) \
+    X(leaf_canopy) \
+    X(leaf_canopy_soft) \
+    X(leaf_window) \
+    X(light_pattern) \
+    X(bounded_pipeline) \
+    X(bounded_enabled) \
+    X(bounded_spatial) \
+    X(bounded_signal) \
+    X(bounded_follow) \
+    X(bounded_mask) \
+    X(bounded_overrides) \
+    X(bounded_has_overrides) \
+    X(bounded_spatial_amount) \
+    X(bounded_strength) \
+    X(bounded_follow_amount) \
+    X(bounded_darken) \
+    X(bounded_brighten) \
+    X(bounded_color_background) \
+    X(bounded_exposure_background) \
+    X(reactive_controls) \
+    X(rim_source_color) \
+    X(rim_source_saturation) \
+    X(shadow_source_color) \
+    X(shadow_source_saturation) \
+    X(follow_amount) \
+    X(follow_background) \
+    X(reactive_source_overrides) \
+    X(reactive_override_mask) \
+    X(reactive_signal) \
+    X(reactive_mask) \
+    X(reactive_spatial) \
+    X(reactive_spatial_amount) \
+    X(reactive_strength) \
+    X(reactive_background) \
+    X(image) \
+    X(rim_border_uv_clamp) \
+    X(rim_border_uv_inner) \
+    X(auto_image) \
+    X(auto_blend) \
+    X(source_exposure) \
+    X(source_saturation) \
+    X(source_tint) \
+    X(source_reactive_amount) \
+    X(source_canvas) \
+    X(mask_value) \
+    X(source_screen_weights) \
+    X(atmosphere_coverage_weights) \
+    X(atmosphere_has_group) \
+    X(atmosphere_group) \
+    X(source_spotlight_weights) \
+    X(source_receive_amount) \
+    X(protected_value) \
+    X(spill_value) \
+    X(layer_source_scale) \
+    X(layer_viewport_y_sign) \
+    X(source_screen_enabled) \
+    X(source_screen_mask) \
+    X(protection_color) \
+    X(protection_mask) \
+    X(exclusion_has_atmosphere) \
+    X(exclusion_original) \
+    X(spill_image) \
+    X(spill_gain)
+
+    struct EffectCommonParams {
+#define GLOWBOX_DECL_COMMON_PARAM(name) gs_eparam_t *name = nullptr;
+        GLOWBOX_COMMON_EFFECT_PARAMS(GLOWBOX_DECL_COMMON_PARAM)
+#undef GLOWBOX_DECL_COMMON_PARAM
+    };
+    struct EffectCommonCache {
+        gs_effect_t *effect = nullptr;
+        EffectCommonParams params{};
+    };
+    mutable EffectCommonCache common_params[3]{};
     bool owns_effect = true;
     gs_texrender_t *base = nullptr, *layout_render = nullptr;
-    gs_texture_t *lightwash_texture = nullptr;
     gs_texrender_t *color_sample_history = nullptr;
     gs_texrender_t *subject_mask = nullptr;
-    gs_texture_t *screen_texture = nullptr;
     gs_texrender_t *color_sample = nullptr, *reference_render = nullptr, *background_render = nullptr;
     obs_weak_source_t *reference = nullptr;
-    gs_texture_t *soft = nullptr, *light = nullptr;
-    float diffusion = 0, glow = 0, radius = 2, threshold = .75f;
+    float radius = 2, threshold = .75f;
     float exposure_gain = 1, contrast = 1, saturation = 1;
-    int divisor = 4, levels = 3, blend = 2;
     int screen_mode = 2;
     float screen_intensity = .3f, screen_opacity = 1, screen_contrast = 0;
     float brightness = 0, color_match_strength = 1;
@@ -202,7 +348,7 @@ struct Compositor {
     bool follow_ready = false;
     int follow_index = 0;
     gs_texrender_t *follow_history[2] = {};
-    Compositor *follow_owner = nullptr; // Move retains the owning source while this treatment exists.
+    Compositor *history_owner = nullptr; // Move retains the owning source while this treatment exists.
     float follow_darken = .5f, follow_brighten = .2f;
     float follow_sensitivity = 1; // Preserves the response of saved Amount settings.
     bool exposure_background = false;
@@ -214,6 +360,7 @@ struct Compositor {
     gs_texrender_t *source_emission = nullptr;
 
     float subject_depth = .25f, shadow_amount = 0;
+    float shadow_source_color = 0, shadow_source_saturation = 1;
     float shadow_size = 1, shadow_softness = .2f, shadow_distance = .035f, shadow_angle = 135;
     int shadow_follow = 1, rim_follow_light = 0;
     vec2 shadow_pivot = {.5f, .5f};
@@ -225,6 +372,21 @@ struct Compositor {
     bool bounded_reactive = false;  // Use the bounded SDR response for reactive lighting.
     uint64_t composition_epoch = 0; // One immutable raw-source snapshot per composition attempt.
 };
+
+inline obs_data_t *retain_layer_settings(const Compositor *f) {
+    std::lock_guard<std::mutex> lock(f->settings_mutex);
+    if (f->layer_settings)
+        obs_data_addref(f->layer_settings);
+    return f->layer_settings;
+}
+inline obs_source_t *acquire_color_reference(const Compositor *f) {
+    std::lock_guard<std::mutex> lock(f->settings_mutex);
+    return f->reference ? obs_weak_source_get_source(f->reference) : nullptr;
+}
+inline std::string snapshot_reactive_source_id(const Compositor *f) {
+    std::lock_guard<std::mutex> lock(f->settings_mutex);
+    return f->reactive_source_id;
+}
 
 // Parallel-plane spotlight geometry: one scale for the footprint and shadow.
 inline float spotlight_plane_scale(const Compositor *f) {
@@ -266,14 +428,18 @@ struct SceneLightScope {
     Compositor *filter;
     LightingValues lighting;
     bool layers;
-    int shadow_follow;
     explicit SceneLightScope(Compositor *, obs_scene_t *);
     ~SceneLightScope();
 };
 void bind_source_reactive(Compositor *, gs_texture_t *fallback);
-void bind_follow_brightness(Compositor *, gs_effect_t *, gs_texture_t *fallback);
+void bind_reactive_controls(Compositor *, gs_effect_t *, gs_texture_t *fallback);
 bool copy_follow_brightness(Compositor *, Compositor *);
 bool reactive_requested(const Compositor *filter);
+bool reactive_lighting_requested(const Compositor *filter, bool source_reactive);
+bool source_color_requested(const Compositor *filter);
+void release_source_color(Compositor *filter);
+bool sample_source_color(Compositor *filter, gs_texture_t *input, bool valid);
+bool copy_source_color(Compositor *from, Compositor *to);
 void update_reactive_source(Compositor *filter, obs_data_t *settings);
 void release_reactive_buffers(Compositor *filter);
 bool sample_reactive_light(Compositor *filter, gs_texture_t *fallback);
@@ -282,6 +448,8 @@ obs_source_t *create_layer_source(obs_source_t *source, gs_effect_t *effect, Lay
 std::string subject_setting_key(obs_sceneitem_t *item);
 void prepare_subject_settings(Compositor *f, obs_scene_t *scene);
 void clear_mirror(Compositor *filter);
+// Borrowed from the scene item while its Show or Hide transition is playing.
+obs_source_t *playing_item_transition(obs_sceneitem_t *item);
 bool sync_mirror(Compositor *filter, obs_scene_t *scene);
 void configure_layers(Compositor *filter, bool background_only);
 void draw_compositor_scene(Compositor *filter, obs_scene_t *scene);
@@ -290,6 +458,8 @@ bool sample_background_color(Compositor *filter);
 bool copy_color_match_history(Compositor *from, Compositor *to);
 bool sample_color_reference(Compositor *filter, gs_texture_t *fallback);
 gs_eparam_t *shader_parameter(Compositor *filter, const char *name);
+const Compositor::EffectCommonParams *cached_effect_params(const Compositor *filter, gs_effect_t *effect);
+void clear_cached_effect_params(Compositor *filter);
 bool render_pass(Compositor *filter, gs_texrender_t *destination, gs_texture_t *input, uint32_t width,
                  uint32_t height, const char *technique);
 bool render_effect_pipeline(Compositor *filter, gs_texture_t *original);

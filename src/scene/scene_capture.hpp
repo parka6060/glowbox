@@ -2,8 +2,11 @@
 #include <obs.h>
 #include <cstddef>
 
+struct matrix4;
+
 namespace glowbox {
 struct Compositor;
+obs_sceneitem_crop visible_item_crop(obs_sceneitem_t *item, const matrix4 &draw);
 
 // A provider replays a scene layout for both color and participation-mask passes.
 

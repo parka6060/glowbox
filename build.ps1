@@ -2,7 +2,8 @@ param(
     [Parameter(Mandatory=$true)][string]$ObsSource,
     [string]$ObsRoot = "$env:ProgramFiles\obs-studio",
     [string]$Output = (Join-Path $PSScriptRoot 'build'),
-    [switch]$Installer
+    [switch]$Installer,
+    [string]$WixTools
 )
 $ErrorActionPreference = 'Stop'
 $ObsSource = (Resolve-Path -LiteralPath $ObsSource).Path
@@ -16,6 +17,9 @@ if (!(Test-Path -LiteralPath $vswhere)) { throw 'Install Visual Studio Build Too
 $vs = & $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
 if (!$vs) { throw 'No C++ build tools found. Install the Desktop development with C++ workload.' }
 $vcvars = Join-Path $vs 'VC/Auxiliary/Build/vcvars64.bat'
+$productVersion = (Get-Content -LiteralPath (Join-Path $PSScriptRoot 'VERSION') -Raw).Trim()
+if ($productVersion -notmatch '^(\d+)\.(\d+)\.(\d+)$') { throw 'Invalid VERSION.' }
+$vMajor, $vMinor, $vPatch = $matches[1], $matches[2], $matches[3]
 New-Item -ItemType Directory -Force -Path $Output | Out-Null
 $environmentScript = Join-Path $Output 'compiler-environment.cmd'
 @('@echo off', "call `"$vcvars`" >nul", 'if errorlevel 1 exit /b 1', 'set') | Set-Content -LiteralPath $environmentScript -Encoding ASCII
@@ -36,7 +40,7 @@ if ($symbols.Count -lt 100) { throw 'Unexpected OBS DLL export table.' }
 if (Test-Path -LiteralPath "$Output/obs.lib") { Remove-Item -LiteralPath "$Output/obs.lib" }
 Invoke-Checked 'lib' @('/nologo', "/def:$Output/obs.def", '/machine:x64', "/out:$Output/obs.lib")
 $includes = @("/I$PSScriptRoot/src", "/I$PSScriptRoot/build-support", "/I$ObsSource/libobs")
-$common = @('/nologo', '/std:c++17', '/EHsc', '/O2', '/MT', "/I$Output") + $includes
+$common = @('/nologo', '/std:c++17', '/utf-8', '/EHsc', '/O2', '/MT', "/I$Output") + $includes
 $nativeShaderRoot = Join-Path $PSScriptRoot 'shaders/native'
 $nativeEffect = [IO.File]::ReadAllText((Join-Path $nativeShaderRoot 'renderer.effect'))
 $localInclude = '(?m)^[ \t]*#include[ \t]+"([A-Za-z0-9_-]+\.effect)"[ \t]*\r?$'
@@ -70,11 +74,45 @@ foreach ($source in (Get-ChildItem -LiteralPath $sourceRoot -Filter '*.cpp' -Rec
     $objects += $object
 }
 if (!$objects.Count) { throw 'No C++ implementation files found in src.' }
-Invoke-Checked 'link' (@('/nologo', '/DLL', "/OUT:$pluginDir/glowbox.dll") + $objects + @("$Output/obs.lib"))
+$versionRc = Join-Path $Output 'glowbox-version.rc'
+$versionRes = Join-Path $Output 'glowbox-version.res'
+$rcLines = @(
+    '#include <winver.h>',
+    'VS_VERSION_INFO VERSIONINFO',
+    "FILEVERSION $vMajor,$vMinor,$vPatch,0",
+    "PRODUCTVERSION $vMajor,$vMinor,$vPatch,0",
+    'FILEFLAGSMASK VS_FFI_FILEFLAGSMASK',
+    'FILEFLAGS VS_FF_PRERELEASE',
+    'FILEOS VOS_NT_WINDOWS32',
+    'FILETYPE VFT_DLL',
+    'FILESUBTYPE VFT2_UNKNOWN',
+    'BEGIN',
+    '    BLOCK "StringFileInfo"',
+    '    BEGIN',
+    '        BLOCK "040904b0"',
+    '        BEGIN',
+    '            VALUE "CompanyName", "Glowbox\0"',
+    '            VALUE "FileDescription", "Glowbox Compositor OBS Plugin\0"',
+    ('            VALUE "FileVersion", "' + $productVersion + '.0\0"'),
+    '            VALUE "InternalName", "glowbox.dll\0"',
+    '            VALUE "OriginalFilename", "glowbox.dll\0"',
+    '            VALUE "ProductName", "Glowbox Compositor\0"',
+    ('            VALUE "ProductVersion", "' + $productVersion + '-preview\0"'),
+    '        END',
+    '    END',
+    '    BLOCK "VarFileInfo"',
+    '    BEGIN',
+    '        VALUE "Translation", 0x409, 1200',
+    '    END',
+    'END'
+)
+[IO.File]::WriteAllText($versionRc, ($rcLines -join "`r`n") + "`r`n", [Text.UTF8Encoding]::new($false))
+Invoke-Checked 'rc' @('/nologo', "/fo$versionRes", $versionRc)
+Invoke-Checked 'link' (@('/nologo', '/DLL', "/OUT:$pluginDir/glowbox.dll") + $objects + @($versionRes, "$Output/obs.lib"))
 $shaderRoot = [IO.Path]::GetFullPath("$PSScriptRoot/shaders")
 $shaderManifest = "manifest.txt"
 $shaderStages = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
-$shaderParts = foreach ($line in (Get-Content -LiteralPath (Join-Path $shaderRoot $shaderManifest))) {
+$shaderParts = foreach ($line in (Get-Content -Encoding UTF8 -LiteralPath (Join-Path $shaderRoot $shaderManifest))) {
     $part = $line.Trim()
     if (!$part -or $part.StartsWith('#')) { continue }
     if ($part -notmatch '^(?:[A-Za-z0-9_-]+/)*[A-Za-z0-9_-]+\.effect$') { throw "Expected a relative .effect stage path: $part" }
@@ -87,36 +125,12 @@ $shaderParts = foreach ($line in (Get-Content -LiteralPath (Join-Path $shaderRoo
 }
 if (!$shaderStages.Count) { throw 'Shader manifest must contain unique stages.' }
 [IO.File]::WriteAllText("$dataDir/compositor.effect", ($shaderParts -join "`n"), [Text.UTF8Encoding]::new($false))
-foreach ($image in @('loading.png','loading-failed.png','spinner.png')) {
+foreach ($image in @('loading.png','loading-failed.png','spinner.png','hearts-material.rg16f','stars-material.rg16f')) {
     Copy-Item -LiteralPath "$PSScriptRoot/assets/$image" -Destination "$dataDir/$image"
 }
 
 if ($Installer) {
-    $csc = "$env:WINDIR/Microsoft.NET/Framework64/v4.0.30319/csc.exe"
-    if (!(Test-Path -LiteralPath $csc)) { throw 'The .NET Framework C# compiler is missing.' }
-    $installerSource = Join-Path $PSScriptRoot 'installer\GlowboxSetup.cs'
-    $installerManifest = Join-Path $PSScriptRoot 'installer\glowbox-setup.manifest'
-    $installerExe = Join-Path $Output 'Glowbox-Setup.exe'
-    $productVersion = (Get-Content -LiteralPath (Join-Path $PSScriptRoot 'VERSION') -Raw).Trim()
-    if ($productVersion -notmatch '^\d+\.\d+\.\d+$') { throw 'Invalid VERSION.' }
-    $installerVersionSource = Join-Path $Output 'installer-version.cs'
-    @(
-        'using System.Reflection;',
-        ('[assembly: AssemblyVersion("' + $productVersion + '.0")]'),
-        ('[assembly: AssemblyFileVersion("' + $productVersion + '.0")]'),
-        ('[assembly: AssemblyInformationalVersion("' + $productVersion + '-preview")]')
-    ) | Set-Content -LiteralPath $installerVersionSource -Encoding UTF8
-    $apiHeader = [IO.File]::ReadAllText((Join-Path $ObsSource 'libobs/obs-config.h'))
-    $apiParts = foreach ($part in @('MAJOR','MINOR')) {
-        $match = [regex]::Match($apiHeader, "(?m)^#define\s+LIBOBS_API_${part}_VER\s+(\d+)")
-        if (!$match.Success) { throw "Cannot read OBS API version: $part" }
-        $match.Groups[1].Value
-    }
-    $apiMetadata = Join-Path $Output 'obs-api.txt'
-    ($apiParts -join '.') | Set-Content -LiteralPath $apiMetadata -Encoding ASCII
-    $dllPayload = [IO.Path]::GetFullPath("$pluginDir/glowbox.dll")
-    $effectPayload = [IO.Path]::GetFullPath("$dataDir/compositor.effect")
-    Invoke-Checked $csc @('/nologo', '/codepage:65001', '/target:winexe', '/platform:x64', "/out:$installerExe", '/reference:System.Windows.Forms.dll', '/reference:System.Drawing.dll', "/win32manifest:$installerManifest", "/resource:$dllPayload,glowbox.dll", "/resource:$effectPayload,compositor.effect", "/resource:$dataDir/loading.png,loading.png", "/resource:$dataDir/loading-failed.png,loading-failed.png", "/resource:$dataDir/spinner.png,spinner.png", "/resource:$apiMetadata,obs-api.txt", $installerSource, $installerVersionSource)
+    & (Join-Path $PSScriptRoot 'installer/msi/build.ps1') -PluginDir (Join-Path $Output 'plugin') -Output $Output -WixTools $WixTools
 }
 Get-FileHash -LiteralPath "$pluginDir/glowbox.dll", "$dataDir/compositor.effect" -Algorithm SHA256 | Format-Table -AutoSize
 Write-Host "Build complete: $Output"

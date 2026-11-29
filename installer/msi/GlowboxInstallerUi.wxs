@@ -1,0 +1,138 @@
+<?xml version="1.0" encoding="utf-8"?>
+<Wix xmlns="http://schemas.microsoft.com/wix/2006/wi">
+  <?include SetupChecks.wxi?>
+  <Fragment>
+    <UI Id="GlowboxInstallerUi">
+      <TextStyle Id="GlowboxBody" FaceName="Tahoma" Size="8" />
+      <TextStyle Id="GlowboxHeading" FaceName="Tahoma" Size="12" />
+      <Property Id="DefaultUIFont" Value="GlowboxBody" />
+      <Property Id="ErrorDialog" Value="ErrorDlg" />
+      <Property Id="GlowboxAction" Value="Install" />
+      <Property Id="GlowboxFilesInUseChoice" Value="UseRM" />
+
+      <Dialog Id="VerifyReadyDlg" Width="384" Height="234" Title="Glowbox Setup" TrackDiskSpace="yes">
+        <Control Id="Begin" Type="PushButton" X="247" Y="207" Width="66" Height="17" Text="[GlowboxAction]" Default="yes" ElevationShield="yes">
+          <Publish Event="ReinstallMode" Value="ecmus">GlowboxAction="Repair"</Publish>
+          <Publish Event="Reinstall" Value="All">GlowboxAction="Repair"</Publish>
+          <Publish Event="Remove" Value="All">GlowboxAction="Remove"</Publish>
+          <?include ConfirmDiskSpace.wxi?>
+        </Control>
+        <?include Portrait.wxi?>
+        <Control Id="InstallTitle" Type="Text" X="201" Y="72" Width="173" Height="30" Text="{\GlowboxHeading}Install Glowbox [ProductVersion]" Hidden="yes">
+          <Condition Action="show">GlowboxAction="Install"</Condition>
+        </Control>
+        <Control Id="InstallText" Type="Text" X="201" Y="106" Width="173" Height="70" Text="Close OBS before installing Glowbox." Hidden="yes">
+          <Condition Action="show">GlowboxAction="Install"</Condition>
+        </Control>
+        <Control Id="RepairTitle" Type="Text" X="201" Y="72" Width="173" Height="30" Text="{\GlowboxHeading}Repair Glowbox" Hidden="yes">
+          <Condition Action="show">GlowboxAction="Repair"</Condition>
+        </Control>
+        <Control Id="RepairText" Type="Text" X="201" Y="106" Width="173" Height="70" Text="Restore the plugin files in OBS." Hidden="yes">
+          <Condition Action="show">GlowboxAction="Repair"</Condition>
+        </Control>
+        <Control Id="RemoveTitle" Type="Text" X="201" Y="72" Width="173" Height="30" Text="{\GlowboxHeading}Remove Glowbox?" Hidden="yes">
+          <Condition Action="show">GlowboxAction="Remove"</Condition>
+        </Control>
+        <Control Id="RemoveText" Type="Text" X="201" Y="106" Width="173" Height="70" Text="Remove the plugin files from OBS. Your saved scenes stay in place." Hidden="yes">
+          <Condition Action="show">GlowboxAction="Remove"</Condition>
+        </Control>
+        <Control Id="Back" Type="PushButton" X="201" Y="207" Width="41" Height="17" Text="Back" Hidden="yes">
+          <Publish Event="NewDialog" Value="GlowboxMaintenance">1</Publish>
+          <Condition Action="show">Installed</Condition>
+        </Control>
+        <Control Id="Cancel" Type="PushButton" X="318" Y="207" Width="56" Height="17" Text="Cancel" Cancel="yes">
+          <Publish Event="SpawnDialog" Value="CancelDlg">1</Publish>
+        </Control>
+      </Dialog>
+
+      <Dialog Id="ProgressDlg" Width="384" Height="234" Title="Glowbox Setup" Modeless="yes">
+        <Control Id="Cancel" Type="PushButton" X="318" Y="207" Width="56" Height="17" Text="Cancel" Cancel="yes">
+          <Publish Event="SpawnDialog" Value="CancelDlg">1</Publish>
+        </Control>
+        <?include Portrait.wxi?>
+        <Control Id="InstallTitle" Type="Text" X="201" Y="72" Width="173" Height="30" Text="{\GlowboxHeading}Installing Glowbox">
+          <Condition Action="hide">GlowboxAction="Remove" OR REMOVE~="ALL" OR GlowboxAction="Repair" OR REINSTALL</Condition>
+        </Control>
+        <Control Id="RepairTitle" Type="Text" X="201" Y="72" Width="173" Height="30" Text="{\GlowboxHeading}Repairing Glowbox" Hidden="yes">
+          <Condition Action="show">(GlowboxAction="Repair" OR REINSTALL) AND NOT (GlowboxAction="Remove" OR REMOVE~="ALL")</Condition>
+        </Control>
+        <Control Id="RemoveTitle" Type="Text" X="201" Y="72" Width="173" Height="30" Text="{\GlowboxHeading}Removing Glowbox" Hidden="yes">
+          <Condition Action="show">GlowboxAction="Remove" OR REMOVE~="ALL"</Condition>
+        </Control>
+        <Control Id="ProgressBar" Type="ProgressBar" X="201" Y="110" Width="173" Height="10" ProgressBlocks="yes">
+          <Subscribe Event="SetProgress" Attribute="Progress" />
+        </Control>
+        <Control Id="ActionText" Type="Text" X="201" Y="129" Width="173" Height="32">
+          <Subscribe Event="ActionText" Attribute="Text" />
+        </Control>
+      </Dialog>
+
+      <Dialog Id="GlowboxFinish" Width="384" Height="234" Title="Glowbox Setup">
+        <Control Id="Finish" Type="PushButton" X="318" Y="207" Width="56" Height="17" Text="&amp;Finish" Default="yes" Cancel="yes">
+          <Publish Event="EndDialog" Value="Return">1</Publish>
+        </Control>
+        <?include Portrait.wxi?>
+        <Control Id="InstalledTitle" Type="Text" X="201" Y="72" Width="173" Height="30" Text="{\GlowboxHeading}Glowbox is installed!">
+          <Condition Action="hide">GlowboxAction="Remove" OR REMOVE~="ALL" OR ACTION="ADMIN"</Condition>
+        </Control>
+        <Control Id="Guide" Type="Hyperlink" X="201" Y="106" Width="173" Height="24" Text="&lt;a href=&quot;https://glowbox.eninabox.art/guide#scene&quot;&gt;Open the scene setup guide&lt;/a&gt;">
+          <Condition Action="hide">GlowboxAction="Remove" OR REMOVE~="ALL" OR ACTION="ADMIN"</Condition>
+        </Control>
+        <Control Id="RemovedTitle" Type="Text" X="201" Y="72" Width="173" Height="30" Text="{\GlowboxHeading}Glowbox was removed" Hidden="yes">
+          <Condition Action="show">GlowboxAction="Remove" OR REMOVE~="ALL"</Condition>
+        </Control>
+        <Control Id="ExtractedTitle" Type="Text" X="201" Y="72" Width="173" Height="30" Text="{\GlowboxHeading}Files extracted" Hidden="yes">
+          <Condition Action="show">ACTION="ADMIN"</Condition>
+        </Control>
+      </Dialog>
+
+      <Dialog Id="GlowboxMaintenance" Width="384" Height="234" Title="Glowbox Setup">
+        <Control Id="Repair" Type="PushButton" X="201" Y="207" Width="53" Height="17" Text="&amp;Repair" Default="yes">
+          <Publish Property="GlowboxAction" Value="Repair">1</Publish>
+          <Publish Event="NewDialog" Value="VerifyReadyDlg">1</Publish>
+          <Condition Action="disable">ARPNOREPAIR</Condition>
+        </Control>
+        <?include Portrait.wxi?>
+        <Control Id="Title" Type="Text" X="201" Y="72" Width="173" Height="30" Text="{\GlowboxHeading}Manage Glowbox" />
+        <Control Id="Description" Type="Text" X="201" Y="106" Width="173" Height="70" Text="Repair the plugin files or remove Glowbox from OBS." />
+        <Control Id="Remove" Type="PushButton" X="259" Y="207" Width="54" Height="17" Text="&amp;Remove">
+          <Publish Property="GlowboxAction" Value="Remove">1</Publish>
+          <Publish Event="NewDialog" Value="VerifyReadyDlg">1</Publish>
+          <Condition Action="disable">ARPNOREMOVE</Condition>
+        </Control>
+        <Control Id="Cancel" Type="PushButton" X="318" Y="207" Width="56" Height="17" Text="Cancel" Cancel="yes">
+          <Publish Event="SpawnDialog" Value="CancelDlg">1</Publish>
+        </Control>
+      </Dialog>
+
+      <Dialog Id="ResumeDlg" Width="384" Height="234" Title="Glowbox Setup" TrackDiskSpace="yes">
+        <Control Id="Resume" Type="PushButton" X="247" Y="207" Width="66" Height="17" Text="Resume" Default="yes" ElevationShield="yes">
+          <?include ConfirmDiskSpace.wxi?>
+        </Control>
+        <?include Portrait.wxi?>
+        <Control Id="Title" Type="Text" X="201" Y="72" Width="173" Height="30" Text="{\GlowboxHeading}Resume setup" />
+        <Control Id="Description" Type="Text" X="201" Y="106" Width="173" Height="70" Text="Continue the interrupted Glowbox installation." />
+        <Control Id="Cancel" Type="PushButton" X="318" Y="207" Width="56" Height="17" Text="Cancel" Cancel="yes">
+          <Publish Event="SpawnDialog" Value="CancelDlg">1</Publish>
+        </Control>
+      </Dialog>
+
+      <?include InstallerMessages.wxi?>
+      <InstallUISequence>
+        <Show Dialog="GlowboxSetupBlocked" Before="LaunchConditions">$(var.Blocked)</Show>
+        <Show Dialog="VerifyReadyDlg" Sequence="1296">NOT Installed</Show>
+        <Show Dialog="GlowboxMaintenance" Sequence="1297">Installed AND NOT (RESUME OR Preselected)</Show>
+        <Show Dialog="ResumeDlg" Sequence="1298">Installed AND (RESUME OR Preselected)</Show>
+        <Show Dialog="ProgressDlg" Before="ExecuteAction" />
+        <Show Dialog="GlowboxFinish" OnExit="success" />
+        <Show Dialog="UserExit" OnExit="cancel">NOT GlowboxBlocked</Show>
+        <Show Dialog="FatalError" OnExit="error" />
+      </InstallUISequence>
+      <AdminUISequence>
+        <Show Dialog="GlowboxFinish" OnExit="success" />
+        <Show Dialog="UserExit" OnExit="cancel" />
+        <Show Dialog="FatalError" OnExit="error" />
+      </AdminUISequence>
+    </UI>
+  </Fragment>
+</Wix>

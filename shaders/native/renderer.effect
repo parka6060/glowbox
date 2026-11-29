@@ -2,7 +2,7 @@
 // RGB with opaque validity, original capture alpha is restored only at output.
 
 uniform float4x4 ViewProj;
-uniform int gb_renderer_revision = 18;
+uniform int gb_renderer_revision = 19;
 uniform texture2d gb_scene_texture;
 uniform texture2d source_screen_mask;
 uniform bool source_screen_enabled;
@@ -21,7 +21,6 @@ uniform float2 gb_input_texel_size;
 uniform float2 gb_blur_step;
 uniform bool gb_has_subject = false;
 uniform bool gb_use_reference_texture = false;
-uniform float4 gb_reference_color = {0.0, 0.0, 0.0, 0.0};
 
 uniform float gb_subject_exposure = 0.0;
 uniform float gb_background_exposure = 0.0;
@@ -70,11 +69,14 @@ sampler_state gb_linear_clamp {
     AddressV = Clamp;
 };
 
+#include "particle-participation.effect"
 float GBSourceScreenReceive(float2 uv) {
-    if (!source_screen_enabled)
-        return 1.0;
-    float4 mask = source_screen_mask.SampleLevel(gb_linear_clamp, uv,0.0);
-    return saturate(1 - mask.b / max(mask.a, .00001));
+    float receiving = 1.0;
+    if (source_screen_enabled) {
+        float4 mask = source_screen_mask.SampleLevel(gb_linear_clamp, uv,0.0);
+        receiving = saturate(1 - mask.b / max(mask.a, .00001));
+    }
+    return receiving;
 }
 struct GBVertex {
     float4 position : POSITION;
@@ -146,9 +148,9 @@ float GBLinearLuminance(float3 linear_rgb)
 
 float4 GBReference()
 {
-    float4 average_value = gb_reference_color;
-    if (gb_use_reference_texture)
-        average_value = gb_reference_texture.SampleLevel(gb_linear_clamp, float2(0.5, 0.5),0.0);
+    if (!gb_use_reference_texture)
+        return float4(0.0, 0.0, 0.0, 0.0);
+    float4 average_value = gb_reference_texture.SampleLevel(gb_linear_clamp, float2(0.5, 0.5), 0.0);
     if (average_value.a <= 0.000001)
         return float4(0.0, 0.0, 0.0, 0.0);
     return float4(average_value.rgb / average_value.a, average_value.a);
@@ -157,13 +159,13 @@ float4 GBReference()
 
 // Bounded automatic offset, saved manual exposure remains independent.
 #include "bounded-reactive.effect"
-uniform texture2d follow_signal;
+#include "source-color.effect"
 uniform float follow_amount;
 uniform bool follow_background;
 float FollowBrightnessGain(bool subject) {
     if (bounded_pipeline || follow_amount <= 0 || (!subject && !follow_background))
         return 1.0;
-    return exp2(follow_signal.SampleLevel(gb_linear_clamp, float2(.5,.5), 0).r * follow_amount);
+    return exp2(reactive_controls.SampleLevel(gb_linear_clamp, float2(.25,.5), 0).r * follow_amount);
 }
 float GBCoverage(float2 uv)
 {
@@ -258,48 +260,81 @@ struct GBPreparedScene {
     float alpha;
 };
 
-GBPreparedScene GBPrepareSceneSample(float2 uv, float resolved_coverage, bool grid_aligned)
-{
+struct GBPreRimState {
     GBPreparedScene prepared;
+    float3 subject_linear;
+    float3 background_linear;
+    float surface_coverage;
+    float2 surface_colors;
+    float surface_opacity;
+};
+GBPreRimState GBPrepareScenePreRim(float2 uv, float resolved_coverage, bool grid_aligned,
+                                   float subject_follow, float background_follow, float screen_receive)
+{
+    GBPreRimState st;
     float4 capture_value = gb_scene_texture.SampleLevel(gb_linear_clamp, uv,0.0);
-    prepared.alpha = capture_value.a;
+    st.prepared.alpha = capture_value.a;
     float3 display_rgb = GBStraight(capture_value);
-    prepared.subject_fraction = GBSubjectFraction(uv, capture_value.a);
+    st.prepared.subject_fraction = GBSubjectFraction(uv, capture_value.a);
     // Selected OBS items already received Auto Color before scene composition.
     // A direct source has no item wrappers, so apply its tint here instead.
     if (!gb_has_subject)
         display_rgb *= GBWashReferenceTint(uv);
-    prepared.source_linear = GBDecode(display_rgb);
+    st.prepared.source_linear = GBDecode(display_rgb);
     float global_gain = exp2(clamp(gb_global_exposure, -3.0, 3.0));
-    float3 subject_linear = saturate(prepared.source_linear * global_gain *
-                                        exp2(clamp(gb_subject_exposure, -3.0, 3.0)) * FollowBrightnessGain(true));
-    float3 background_linear = prepared.source_linear * global_gain *
-                               exp2(clamp(gb_background_exposure, -3.0, 3.0)) * FollowBrightnessGain(false);
-    float surface_coverage = resolved_coverage;
+    st.subject_linear = saturate(st.prepared.source_linear * global_gain *
+                                 exp2(clamp(gb_subject_exposure, -3.0, 3.0)) * subject_follow);
+    st.background_linear = st.prepared.source_linear * global_gain *
+                           exp2(clamp(gb_background_exposure, -3.0, 3.0)) * background_follow;
+    st.surface_coverage = resolved_coverage;
 #ifdef _D3D11
     [branch]
 #endif
-    if (surface_coverage < 0.0)
-        surface_coverage = GBSubjectSurfaceCoverage(uv, prepared.alpha, prepared.subject_fraction, grid_aligned);
-    float surface_opacity = GBScreenSurfaceOpacity() * GBSourceScreenReceive(uv);
-    float2 surface_colors = float2(0.0, 0.0);
-    if (surface_opacity > 0.0)
-        surface_colors = GBSurfaceBlendColors(uv.y);
-    subject_linear = GBApplySubjectSurface(subject_linear, surface_coverage, surface_colors.x, surface_opacity);
-    surface_coverage = GBSubjectSurfaceUnion(surface_coverage, surface_opacity);
+    if (st.surface_coverage < 0.0)
+        st.surface_coverage = GBSubjectSurfaceCoverage(uv, st.prepared.alpha, st.prepared.subject_fraction, grid_aligned);
+    st.surface_opacity = GBScreenSurfaceOpacity() * screen_receive;
+    st.surface_colors = float2(0.0, 0.0);
+    if (st.surface_opacity > 0.0)
+        st.surface_colors = GBSurfaceBlendColors(uv.y);
+    st.subject_linear = GBApplySubjectSurface(st.subject_linear, st.surface_coverage, st.surface_colors.x, st.surface_opacity);
+    st.surface_coverage = GBSubjectSurfaceUnion(st.surface_coverage, st.surface_opacity);
+    return st;
+}
+GBPreparedScene GBPrepareSceneFinish(GBPreRimState st)
+{
+    st.prepared.subject_fraction = st.surface_coverage;
+    float3 linear_rgb = lerp(st.background_linear, st.subject_linear, st.surface_coverage);
+    linear_rgb = GBApplySceneSurface(linear_rgb, st.surface_colors.y, st.surface_opacity);
+    st.prepared.treated_linear = linear_rgb;
+    return st.prepared;
+}
+GBPreparedScene GBPrepareSceneSampleSimple(float2 uv, float resolved_coverage, bool grid_aligned)
+{
+    GBPreRimState st = GBPrepareScenePreRim(uv, resolved_coverage, grid_aligned, 1.0, 1.0, 1.0);
 #ifdef _D3D11
     [branch]
 #endif
     if (GBRimActive()) {
-        GBRimSurface surface = GBApplyRimSurface(subject_linear, surface_coverage, uv);
-        subject_linear = surface.linear_rgb;
-        surface_coverage = surface.subject_fraction;
+        GBRimSurface surface = GBApplyRimSurfaceSimple(st.subject_linear, st.surface_coverage, uv);
+        st.subject_linear = surface.linear_rgb;
+        st.surface_coverage = surface.subject_fraction;
     }
-    prepared.subject_fraction = surface_coverage;
-    float3 linear_rgb = lerp(background_linear, subject_linear, surface_coverage);
-    linear_rgb = GBApplySceneSurface(linear_rgb, surface_colors.y, surface_opacity);
-    prepared.treated_linear = linear_rgb;
-    return prepared;
+    return GBPrepareSceneFinish(st);
+}
+GBPreparedScene GBPrepareSceneSample(float2 uv, float resolved_coverage, bool grid_aligned)
+{
+    GBPreRimState st = GBPrepareScenePreRim(uv, resolved_coverage, grid_aligned,
+                                            FollowBrightnessGain(true), FollowBrightnessGain(false),
+                                            GBSourceScreenReceive(uv));
+#ifdef _D3D11
+    [branch]
+#endif
+    if (GBRimActive()) {
+        GBRimSurface surface = GBApplyRimSurface(st.subject_linear, st.surface_coverage, uv);
+        st.subject_linear = surface.linear_rgb;
+        st.surface_coverage = surface.subject_fraction;
+    }
+    return GBPrepareSceneFinish(st);
 }
 
 #include "rim-edge-stage.effect"
@@ -308,12 +343,20 @@ GBPreparedScene GBPrepareSceneSample(float2 uv, float resolved_coverage, bool gr
 // to stay within OBS's eight-texture limit.
 float4 GBSceneLightPixel(GBVertex vertex_in) : TARGET {
     float4 prepared=gb_input_texture.SampleLevel(gb_linear_clamp,vertex_in.uv,0.0);
-    if(light_pattern>.5) prepared.rgb=ApplyLeaves(prepared.rgb,vertex_in.uv);
-    else prepared.rgb=ApplySpotlight(GBApplyMainWash(prepared.rgb,vertex_in.uv),vertex_in.uv);
+    prepared.rgb=ApplySpotlight(GBApplyMainWash(prepared.rgb,vertex_in.uv),vertex_in.uv);
     return prepared;
 }
 technique SceneLight {
     pass { vertex_shader=GBVertexMain(vertex_in);pixel_shader=GBSceneLightPixel(vertex_in); }
+}
+// Canopy has its own entry point so its textures don't count against the other lights.
+float4 GBSceneLeavesPixel(GBVertex vertex_in) : TARGET {
+    float4 prepared=gb_input_texture.SampleLevel(gb_linear_clamp,vertex_in.uv,0.0);
+    prepared.rgb=ApplyLeaves(prepared.rgb,vertex_in.uv);
+    return prepared;
+}
+technique SceneLeaves {
+    pass { vertex_shader=GBVertexMain(vertex_in);pixel_shader=GBSceneLeavesPixel(vertex_in); }
 }
 
 float4 GBLightExtractPixel(GBVertex vertex_in) : TARGET
@@ -322,18 +365,38 @@ float4 GBLightExtractPixel(GBVertex vertex_in) : TARGET
     // Sharp RGB stays straight, extraction uses coverage only for emitted light.
     return float4(prepared.treated_linear, prepared.alpha);
 }
+float4 GBLightExtractSceneLightPixel(GBVertex vertex_in) : TARGET
+{
+    GBPreparedScene prepared = GBPrepareSceneSimple(vertex_in.uv);
+    float3 rgb = ApplySpotlightSimple(GBApplyMainWash(prepared.treated_linear, vertex_in.uv), vertex_in.uv);
+    return float4(rgb, prepared.alpha);
+}
+float4 GBLightExtractSceneLeavesPixel(GBVertex vertex_in) : TARGET
+{
+    GBPreparedScene prepared = GBPrepareSceneSimple(vertex_in.uv);
+    float3 rgb = ApplyLeavesSimple(prepared.treated_linear, vertex_in.uv);
+    return float4(rgb, prepared.alpha);
+}
 
 #include "light-field-stage.effect"
 
 #include "screen-stage.effect"
 
+float4 GBDirectFinishPixel(GBVertex vertex_in) : TARGET
+{
+    GBPreparedScene prepared = GBPrepareScene(vertex_in.uv);
+    if (prepared.alpha <= 0.0)
+        return float4(0.0, 0.0, 0.0, prepared.alpha);
+    float3 display_rgb = GBEncode(GBApplyTone(saturate(prepared.treated_linear)));
+    return float4(saturate(display_rgb) * prepared.alpha, prepared.alpha);
+}
 float4 GBFinishPixel(GBVertex vertex_in) : TARGET
 {
     float alpha = gb_scene_texture.SampleLevel(gb_linear_clamp, vertex_in.uv,0.0).a;
     if (alpha <= 0.0)
         return float4(0.0, 0.0, 0.0, alpha);
     float3 linear_rgb = gb_input_texture.SampleLevel(gb_linear_clamp, vertex_in.uv,0.0).rgb;
-    float receive = GBSourceScreenReceive(vertex_in.uv);
+    float receive = AtmosphereReceive(GBSourceScreenReceive(vertex_in.uv), vertex_in.uv, alpha, false);
     if (gb_screen_mode != 0 && gb_effect_opacity > 0.0)
     {
         float4 full_field = gb_light_texture.SampleLevel(gb_linear_clamp, vertex_in.uv,0.0);
@@ -359,6 +422,24 @@ technique LightExtract {
     pass {
         vertex_shader = GBVertexMain(vertex_in);
         pixel_shader = GBLightExtractPixel(vertex_in);
+    }
+}
+technique LightExtractSceneLight {
+    pass {
+        vertex_shader = GBVertexMain(vertex_in);
+        pixel_shader = GBLightExtractSceneLightPixel(vertex_in);
+    }
+}
+technique LightExtractSceneLeaves {
+    pass {
+        vertex_shader = GBVertexMain(vertex_in);
+        pixel_shader = GBLightExtractSceneLeavesPixel(vertex_in);
+    }
+}
+technique DirectFinish {
+    pass {
+        vertex_shader = GBVertexMain(vertex_in);
+        pixel_shader = GBDirectFinishPixel(vertex_in);
     }
 }
 technique Downsample {

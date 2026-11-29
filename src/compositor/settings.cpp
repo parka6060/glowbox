@@ -2,6 +2,17 @@
 #include "compositor/compositor.hpp"
 
 namespace glowbox {
+static void update_scene_color_defaults(obs_data_t *settings) {
+    const char *keys[][2] = {{"contrast", "contrast_adjust"}, {"saturation", "saturation_adjust"}};
+    for (const auto &key : keys) {
+        // Display legacy gains on centered sliders without overriding legacy updates or the renderer's fallback.
+        const float adjustment = obs_data_has_user_value(settings, key[0])
+                                     ? bounded_setting(settings, key[0], 0, 2) - 1.f
+                                     : 0;
+        obs_data_set_default_double(settings, key[1], adjustment);
+    }
+}
+
 static void migrate_lightwash_settings(obs_data_t *s) {
     if (!obs_data_get_bool(s, "lightwash_split_controls")) {
         float intensity =
@@ -39,10 +50,7 @@ static void migrate_light_follow_settings(obs_data_t *s) {
 }
 
 static void update_color_reference(Compositor *f, obs_data_t *s) {
-    if (f->reference) {
-        obs_weak_source_release(f->reference);
-        f->reference = nullptr;
-    }
+    obs_weak_source_t *next_reference = nullptr;
     const char *reference_name = obs_data_get_string(s, "reference_source");
     bool stable_reference = strncmp(reference_name, "uuid:", 5) == 0;
     auto *reference = acquire_source_reference(reference_name);
@@ -53,9 +61,17 @@ static void update_color_reference(Compositor *f, obs_data_t *s) {
             obs_data_set_string(s, "reference_source", id.c_str());
         }
         if (reference != f->source && reference != obs_filter_get_parent(f->source))
-            f->reference = obs_source_get_weak_source(reference);
+            next_reference = obs_source_get_weak_source(reference);
         obs_source_release(reference);
     }
+    obs_weak_source_t *previous = nullptr;
+    {
+        std::lock_guard<std::mutex> lock(f->settings_mutex);
+        previous = f->reference;
+        f->reference = next_reference;
+    }
+    if (previous)
+        obs_weak_source_release(previous);
 }
 
 void update_settings(void *data, obs_data_t *s) {
@@ -64,11 +80,18 @@ void update_settings(void *data, obs_data_t *s) {
     auto *f = (Compositor *)data;
     // Intensity stores a curved slider position, Opacity is a linear fade.
 
+    update_scene_color_defaults(s);
     migrate_lightwash_settings(s);
-    if (f->layer_settings)
-        obs_data_release(f->layer_settings);
-    f->layer_settings = obs_data_create();
-    obs_data_apply(f->layer_settings, s);
+    auto *next_layers = obs_data_create();
+    obs_data_apply(next_layers, s);
+    obs_data_t *previous_layers = nullptr;
+    {
+        std::lock_guard<std::mutex> lock(f->settings_mutex);
+        previous_layers = f->layer_settings;
+        f->layer_settings = next_layers;
+    }
+    if (previous_layers)
+        obs_data_release(previous_layers);
     prepare_subject_settings(f, obs_scene_from_source(obs_filter_get_parent(f->source)));
     f->native_requested = true;
     update_reactive_source(f, s);
@@ -80,6 +103,8 @@ void update_settings(void *data, obs_data_t *s) {
     obs_data_set_double(s, "camera_y", f->view.y);
     f->shadow_amount =
         obs_data_get_bool(s, "shadow_enabled") ? bounded_setting(s, "shadow_opacity", 0, 1) : 0;
+    f->shadow_source_color = bounded_setting(s, "shadow_source_color", 0, 1);
+    f->shadow_source_saturation = bounded_setting(s, "shadow_source_saturation", 0, 1);
     f->shadow_follow = std::clamp((int)obs_data_get_int(s, "shadow_follow"), 0, 1);
     f->shadow_size = bounded_setting(s, "shadow_size", .5f, 2);
     f->shadow_softness = bounded_setting(s, "shadow_softness", 0, 1);
@@ -98,7 +123,10 @@ void update_settings(void *data, obs_data_t *s) {
     vec4_from_rgba(&f->lighting.spotlight_light_color,
                    (uint32_t)obs_data_get_int(s, "spotlight_light_color"));
     vec4_from_rgba(&f->lighting.spotlight_color, (uint32_t)obs_data_get_int(s, "spotlight_color"));
+    f->rim_source_color = bounded_setting(s, "rim_source_color", 0, 1);
+    f->rim_source_saturation = bounded_setting(s, "rim_source_saturation", 0, 2);
     f->rim_enabled = obs_data_get_bool(s, "rim_enabled");
+    f->rim_ignore_borders = obs_data_get_bool(s, "rim_ignore_borders");
     f->rim_follow_light = std::clamp((int)obs_data_get_int(s, "rim_follow_light"), 0, 2);
     f->rim_follow_source = f->rim_follow_light != 0;
     f->rim_follow_ready = false;
@@ -114,13 +142,13 @@ void update_settings(void *data, obs_data_t *s) {
     vec4_from_rgba(&f->rim_color, (uint32_t)obs_data_get_int(s, "rim_color"));
     f->subject_exposure_gain = std::exp2(bounded_setting(s, "subject_exposure", -3, 3));
     f->background_exposure_gain = std::exp2(bounded_setting(s, "background_exposure", -3, 3));
-    f->wants_layers = f->subject_exposure_gain != 1 || f->background_exposure_gain != 1;
+    bool wants = f->subject_exposure_gain != 1 || f->background_exposure_gain != 1;
     for (auto *i = obs_data_first(s); i; obs_data_item_next(&i))
         if (strncmp(obs_data_item_get_name(i), "subject_", 8) == 0 &&
             obs_data_item_gettype(i) == OBS_DATA_BOOLEAN && obs_data_item_get_bool(i))
-            f->wants_layers = true;
-    f->diffusion = bounded_setting(s, "diffusion", 0, 1);
-    f->glow = bounded_setting(s, "glow", 0, 2);
+            wants = true;
+    f->authored_wants_layers.store(wants, std::memory_order_release);
+    f->wants_layers = wants;
     f->radius = bounded_setting(s, "radius", .25f, 6);
     f->threshold = bounded_setting(s, "threshold", 0, .99f);
     f->exposure_gain = std::exp2(bounded_setting(s, "exposure", -3, 3));
@@ -137,13 +165,12 @@ void update_settings(void *data, obs_data_t *s) {
     if (obs_data_get_double(s, "screen_contrast") < 0)
         obs_data_set_double(s, "screen_contrast", 0);
     // A missing screen_mode can retain both saved effects.
-    if (obs_data_has_user_value(s, "screen_mode") ||
-        (!obs_data_has_user_value(s, "diffusion") && !obs_data_has_user_value(s, "glow"))) {
-        f->diffusion = f->screen_mode == 2 ? std::min(1.f, f->screen_intensity * f->screen_opacity) : 0;
-        f->glow = f->screen_mode == 3 ? f->screen_intensity * f->screen_opacity : 0;
-    } else {
-        f->screen_mode = f->glow > 0 ? 3 : f->diffusion > 0 ? 2 : 0;
-        f->screen_intensity = f->glow > 0 ? f->glow : f->diffusion;
+    if (!obs_data_has_user_value(s, "screen_mode") &&
+        (obs_data_has_user_value(s, "diffusion") || obs_data_has_user_value(s, "glow"))) {
+        const float legacy_diffusion = bounded_setting(s, "diffusion", 0, 1);
+        const float legacy_glow = bounded_setting(s, "glow", 0, 2);
+        f->screen_mode = legacy_glow > 0 ? 3 : legacy_diffusion > 0 ? 2 : 0;
+        f->screen_intensity = legacy_glow > 0 ? legacy_glow : legacy_diffusion;
     }
     f->brightness = bounded_setting(s, "brightness", -1, 1);
     f->color_match_strength = bounded_setting(s, "auto_blend", 0, 1);
@@ -158,17 +185,9 @@ void update_settings(void *data, obs_data_t *s) {
     f->lighting.lightwash_type = std::clamp((int)obs_data_get_int(s, "flare_type"), 0, 2);
     update_color_reference(f, s);
     f->color_sample_elapsed = .1f;
-
-    f->divisor = (int)obs_data_get_int(s, "resolution");
-    if (f->divisor != 2 && f->divisor != 4 && f->divisor != 8)
-        f->divisor = 4;
-    f->levels = std::clamp((int)obs_data_get_int(s, "levels"), 1, 5);
-    f->blend = std::clamp((int)obs_data_get_int(s, "blend"), 0, 2);
     f->processed = false;
 }
 void default_settings(obs_data_t *s) {
-    obs_data_set_default_bool(s, "experimental_native_renderer", true);
-
     obs_data_set_default_bool(s, "experimental_bounded_reactive", true);
     obs_data_set_default_string(s, "light_source", "");
     obs_data_set_default_double(s, "light_strength", .5);
@@ -176,6 +195,9 @@ void default_settings(obs_data_t *s) {
     obs_data_set_default_bool(s, "light_background", false);
     obs_data_set_default_bool(s, "exposure_background", false);
     obs_data_set_default_bool(s, "rim_enabled", false);
+    obs_data_set_default_bool(s, "rim_ignore_borders", false);
+    obs_data_set_default_double(s, "rim_source_color", 0);
+    obs_data_set_default_double(s, "rim_source_saturation", 1.5);
     obs_data_set_default_bool(s, "rim_follow_source", false);
     obs_data_set_default_int(s, "rim_type", 0);
     obs_data_set_default_int(s, "rim_blend", 7);
@@ -216,6 +238,8 @@ void default_settings(obs_data_t *s) {
     obs_data_set_default_double(s, "camera_x", 0);
     obs_data_set_default_double(s, "camera_y", 0);
     obs_data_set_default_bool(s, "shadow_enabled", false);
+    obs_data_set_default_double(s, "shadow_source_color", 0);
+    obs_data_set_default_double(s, "shadow_source_saturation", 1);
     obs_data_set_default_double(s, "shadow_opacity", .65);
     obs_data_set_default_int(s, "shadow_follow", 1);
     obs_data_set_default_double(s, "shadow_size", 1);

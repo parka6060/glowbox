@@ -5,7 +5,14 @@
 
 namespace glowbox {
 static bool render_subject_mask(Compositor *f, gs_texture_t *original) {
-    if (f->layered) {
+    if (!f->layered) {
+        gs_texrender_destroy(f->subject_mask);
+        f->subject_mask = nullptr;
+    } else {
+        if (!f->subject_mask)
+            f->subject_mask = gs_texrender_create(GS_RGBA, GS_ZS_NONE);
+        if (!f->subject_mask)
+            return false;
         gs_texrender_reset(f->subject_mask);
         if (!gs_texrender_begin(f->subject_mask, f->width, f->height))
             return false;
@@ -31,7 +38,7 @@ static bool render_subject_mask(Compositor *f, gs_texture_t *original) {
                                         [](const MirrorItem &item) { return item.view->is_treated_subject; }))) {
         // Keep subject/background weights correct beneath translucent protected overlays.
         if (!f->exclusion_subject)
-            f->exclusion_subject = gs_texrender_create(GS_RGBA16F, GS_ZS_NONE);
+            f->exclusion_subject = gs_texrender_create(GS_RGBA, GS_ZS_NONE);
         // OBS clears texture inputs at technique end, bind this pass explicitly.
         gs_effect_set_texture(shader_parameter(f, "protection_mask"),
                               gs_texrender_get_texture(f->protection_mask));

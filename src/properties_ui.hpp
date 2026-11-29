@@ -5,10 +5,12 @@
 
 namespace glowbox {
 inline void add_glowbox_footer(obs_properties_t *properties) {
-    auto *creator = obs_properties_add_button(properties, "creator", "Created by eninabox", nullptr);
-    obs_property_button_set_type(creator, OBS_BUTTON_URL);
-    char url[] = "https://eninabox.art";
-    obs_property_button_set_url(creator, url);
+    obs_properties_add_text(properties, "glowbox_links",
+        "<a href=\"https://glowbox.eninabox.art/guide.html\">Glowbox guide</a>"
+        " &nbsp; "
+        "<a href=\"https://buy.stripe.com/4gM14nc66cxJ9N18D61RC02\">Support Glowbox</a>"
+        " &nbsp; "
+        "<a href=\"https://eninabox.art\">Created by eninabox</a>", OBS_TEXT_INFO);
 }
 inline bool property_source_available(obs_data_t *settings, const char *key) {
     const char *id = obs_data_get_string(settings, key);
@@ -26,6 +28,5 @@ inline void add_missing_source_choice(obs_property_t *list, obs_data_t *settings
 inline void exposure_units(obs_properties_t *properties, const char *key) {
     auto *p = obs_properties_get(properties, key);
     obs_property_float_set_suffix(p, " stops");
-    obs_property_set_long_description(p, "0 keeps the current exposure. +1 doubles the light level; -1 halves it.");
 }
 }

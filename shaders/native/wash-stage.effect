@@ -60,7 +60,7 @@ float3 GBApplyMainWash(float3 linear_rgb, float2 uv)
     float3 attenuated_linear=lerp(linear_rgb,shadowed,0.6*strength);
     float3 illumination_linear = GBDecode(saturate(gb_wash_color)) *
                                  GBWashReferenceTint(uv) *
-                                 falloffs.x * falloffs.x * strength * SurfacePattern(uv);
+                                 falloffs.x * falloffs.x * strength;
     int standard_mode = 5;
     if (gb_wash_blend_mode == 1)
         standard_mode = 7;

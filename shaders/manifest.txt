@@ -1,12 +1,18 @@
 # Support shader modules for the current renderer.
 native/bounded-reactive.effect
+native/particle-participation.effect
+native/source-color.effect
 support-common.effect
 perceptual.effect
 subject.effect
 reactive.effect
+source-color-analysis.effect
 native/leaf-canopy-stage.effect
 native/wash-profile.effect
 native/spotlight-stage.effect
+particle-symbols.effect
+atmosphere.effect
+rain-splashes.effect
 native/capture-techniques.effect
 exclusion.effect
 transition.effect

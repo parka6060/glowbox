@@ -134,13 +134,13 @@ float4 ReactiveLightAt(float2 uv) {
     // Fully spatial light does not consume the global signal. Keep the mixed
     // path below for fractional participation during Move transitions.
     if (reactive_spatial_amount == 1) {
-        float4 local = reactive_spatial.Sample(linear_sampler, uv);
+        float4 local = reactive_spatial.SampleLevel(linear_sampler, uv, 0.0);
         return float4(local.rgb / max(local.a, .00001), local.a);
     }
-    float4 light=ReactiveLightFrom(reactive_signal.Sample(linear_sampler,float2(.25,.5)),
-                                 reactive_signal.Sample(linear_sampler,float2(.75,.5)));
+    float4 light=ReactiveLightFrom(reactive_signal.SampleLevel(linear_sampler,float2(.25,.5),0.0),
+                                 reactive_signal.SampleLevel(linear_sampler,float2(.75,.5),0.0));
     if(reactive_spatial_amount>0) {
-        float4 local=reactive_spatial.Sample(linear_sampler,uv);
+        float4 local=reactive_spatial.SampleLevel(linear_sampler,uv,0.0);
         float4 mixed=lerp(float4(light.rgb*light.a,light.a),local,reactive_spatial_amount);
         light=float4(mixed.rgb/max(mixed.a,.00001),mixed.a);
     }
@@ -181,11 +181,11 @@ float4 ReactiveSpatialAnalysis(Vertex v) : TARGET {
         light=float4(field.rgb/max(field.a,.00001),field.a);
     }
     float4 current=float4(light.rgb*light.a,light.a);
+    if (!reactive_has_spatial_history) return current;
     float4 previous=reactive_spatial_previous.SampleLevel(linear_sampler,v.uv,0);
     // Small fluctuations settle gently, large changes keep a fast flash response.
     float change = length(current.rgb - previous.rgb) / max(length(previous.rgb), .15);
     float response_time = lerp(.035, .012, smoothstep(.12, .65, change));
-    if (!reactive_has_spatial_history) return current;
     float response=ReactiveResponse(response_time);
     return bounded_analysis ? SmoothReactiveColor(previous,current,response) : lerp(previous,current,response);
 }

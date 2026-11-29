@@ -27,7 +27,7 @@ inline SourceProtection source_protection(const SourcePolicy &policy) {
 }
 SourceProtection source_protection(obs_source_t *source);
 struct SceneFeatures {
-    bool exclusions = false, screen = false, reactive_overrides = false;
+    bool exclusions = false, screen = false, reactive = false, reactive_overrides = false;
     bool light = false, rays = false, treatment = false;
 };
 SceneFeatures scene_features(obs_scene_t *scene);

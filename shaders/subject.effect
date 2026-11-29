@@ -1,12 +1,23 @@
-uniform float layer_gain;
+uniform float2 atmosphere_coverage_weights;
+uniform bool atmosphere_has_group = false;
+uniform texture2d atmosphere_group;
+float4 AtmosphereMask(float alpha, float2 uv) {
+    // Rain and its covering siblings share the group fade, their internal coverage stays unchanged.
+    float part = atmosphere_has_group ? atmosphere_group.Sample(linear_sampler, uv).a : 0.0;
+    return float4(lerp(float2(part, part), float2(alpha, alpha), atmosphere_coverage_weights), 0.0, max(alpha, part));
+}
+float4 AtmosphereCoverage(Vertex v) : TARGET {
+    float alpha = image.Sample(linear_sampler, v.uv).a;
+    return AtmosphereMask(alpha, v.uv);
+}
+technique AtmosphereCoverage { pass { vertex_shader = VS(v); pixel_shader = AtmosphereCoverage(v); } }
 uniform float source_exposure;
 uniform float source_saturation;
 uniform float4 source_tint;
 uniform float source_reactive_amount;
 uniform float2 source_canvas;
 // Use a restrained upper tint and stronger lower tint from the background hue.
-float3 AutoTint(float2 uv) {
-    float4 sample=auto_image.Sample(linear_sampler,float2(.5,.5));
+float3 AutoTintFromSample(float4 sample, float2 uv) {
     if(sample.a<.00001)return float3(1,1,1);
     float3 rgb=saturate(sample.rgb/sample.a);
     float peak=max(rgb.r,max(rgb.g,rgb.b));
@@ -16,6 +27,9 @@ float3 AutoTint(float2 uv) {
     float3 upper=lerp(float3(1,1,1),hue,min(sat,.08)/max(sat,.00001))*max(peak,.95);
     float3 lower=hue*max(peak,.8);
     return lerp(upper,lower,.2*smoothstep(.25,1.0,uv.y));
+}
+float3 AutoTint(float2 uv) {
+    return AutoTintFromSample(auto_image.Sample(linear_sampler,float2(.5,.5)), uv);
 }
 float4 SourceCorrection(float4 color) {
     if (source_exposure != 1 || source_saturation != 1 ||
@@ -28,7 +42,7 @@ float4 SourceCorrection(float4 color) {
     return color;
 }
 float4 LayerColor(float4 color, float2 uv) {
-    color.rgb *= layer_gain * lerp(float3(1,1,1), AutoTint(uv), auto_blend);
+    color.rgb *= lerp(float3(1,1,1), AutoTint(uv), auto_blend);
     return color;
 }
 float4 Layer(Vertex v) : TARGET {
@@ -64,6 +78,11 @@ LayerViewportVertex LayerViewportVS(LayerViewportInput v) {
     result.uv = v.uv;
     return result;
 }
+float4 ViewportAtmosphereCoverage(LayerViewportVertex v) : TARGET {
+    float alpha = image.Sample(linear_sampler, v.uv).a;
+    return AtmosphereMask(alpha, v.source_uv);
+}
+technique ViewportAtmosphereCoverage { pass { vertex_shader = LayerViewportVS(v); pixel_shader = ViewportAtmosphereCoverage(v); } }
 float4 ViewportLayer(LayerViewportVertex v) : TARGET {
     return LayerColor(image.Sample(linear_sampler, v.uv), v.source_uv);
 }

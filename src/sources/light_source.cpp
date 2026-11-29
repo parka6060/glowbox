@@ -14,7 +14,7 @@ double light_animation_seconds() {
 namespace {
 constexpr const char *light_id = "glowbox_light_source";
 const char *light_name(void *) {
-    return "Glowbox Light (Preview)";
+    return "Glowbox Light";
 }
 struct LightState {
     obs_source_t *source;
@@ -213,10 +213,16 @@ bool category_changed(obs_properties_t *p, obs_property_t *property, obs_data_t 
     controls_changed(p, property, s);
     return category != previous;
 }
-bool canopy_preset(obs_properties_t *, obs_property_t *, obs_data_t *s) {
-    int choice = (int)obs_data_get_int(s, "canopy_start");
-    if (choice < 1 || choice > 6)
+bool canopy_preset(obs_properties_t *p, obs_property_t *, void *) {
+    auto *source = properties_source(p);
+    if (!source)
         return false;
+    auto *s = obs_source_get_settings(source);
+    int choice = (int)obs_data_get_int(s, "canopy_start");
+    if (choice < 1 || choice > 6) {
+        obs_data_release(s);
+        return false;
+    }
     const double values[][9] = {
         {.49, .72, .7, .77, 1.49, .42, .6, .9, 119}, {.65, .55, .5, .55, 1, .4, .65, 1, 0},
         {.62, .42, .76, .28, .70, .23, .65, .85, 0}, {.77, .64, .4, .7, 1.32, .4, .75, 1.15, 0},
@@ -229,6 +235,8 @@ bool canopy_preset(obs_properties_t *, obs_property_t *, obs_data_t *s) {
     obs_data_set_int(s, "canopy_seed", choice == 1 ? 1114847375 : 43);
     obs_data_set_int(s, "canopy_start", 0);
     canopy_palette(s, choice == 1);
+    obs_source_update(source, s);
+    obs_data_release(s);
     return true;
 }
 
@@ -257,26 +265,20 @@ bool controls_changed(obs_properties_t *p, obs_property_t *, obs_data_t *s) {
             changed = true;
         }
     };
-    const char *purpose = pattern == 1 ? "Foliage: moving leaf shadows and light gaps."
-                          : type == 0
-                              ? "Spotlight: a local pool of light. Resize the source to change its reach."
-                          : type == 1 ? "Wash: blend a broad color gradient into the scene."
-                                      : "Directional: parallel light for broad daylight and aligned shadows. "
-                                        "Rotate the source to aim it.";
-    obs_property_set_description(obs_properties_get(p, "effect_help"), purpose);
     const bool bounded = type != 2 || obs_data_get_double(s, "light_coverage") < .5;
     show("light_shade", true);
     show("advanced_controls", advanced);
     show("starting_look", pattern == 1);
     show("leaf_motion", pattern == 1);
-    show("shape", bounded);
-    show("softness", bounded);
+    show("shape", type != 1);
+    show("color_refinements", surface && (pattern == 1 || type == 0));
+    show("softness", bounded && type != 1);
     show("wash_intensity", type == 1);
     show("brightness", type != 1);
     show("opacity", true);
     show("darkness", surface && type == 0 && pattern == 0);
-    show("tilt", type == 0 && advanced);
-    show("falloff", advanced && type != 1);
+    show("tilt", type == 0);
+    show("falloff", type != 1);
     show("wash_blend", surface && type == 1 && pattern == 0 && advanced);
     // Leave ray controls available at zero. Rebuilding on the zero crossing
     // destroys the active Qt slider and interrupts the user's drag.
@@ -286,10 +288,12 @@ bool controls_changed(obs_properties_t *p, obs_property_t *, obs_data_t *s) {
     show("ray_movement", pattern == 0);
     show("ray_detail", pattern == 0 && advanced);
     show("light_coverage", type == 2);
-    show("motion_drift", pattern == 0 && advanced);
-    show("motion_opposing", pattern == 0 && advanced);
-    show("motion_fading", pattern == 0 && advanced);
+    show("motion_drift", type != 0 && pattern == 0 && advanced);
+    show("motion_opposing", type != 0 && pattern == 0 && advanced);
+    show("motion_fading", type != 0 && pattern == 0 && advanced);
     show("canopy_scale", pattern == 1);
+    obs_property_set_long_description(obs_properties_get(p, "falloff"), type == 0
+        ? "Fades the light on surfaces with distance. Spotlight rays fade separately." : nullptr);
     show("pattern_amount", pattern > 0);
     show("leaf_controls", pattern == 1);
     show("leaf_depth", pattern == 1);
@@ -319,13 +323,6 @@ obs_properties_t *properties(void *data) {
         std::lock_guard<std::mutex> lock(light->mutex);
         light->status_text = status;
     }
-    obs_properties_add_text(
-        p, "placement_help",
-        "View the scene preview to see the light. Move, resize and rotate its source there.", OBS_TEXT_INFO);
-    obs_properties_add_text(p, "ownership_help",
-                            "One active Glowbox Light per scene. Shared sources share settings. Move blends "
-                            "each scene's light automatically; no light-to-light link is needed.",
-                            OBS_TEXT_INFO);
     auto *type =
         obs_properties_add_list(p, "light_category", "Effect", OBS_COMBO_TYPE_LIST, OBS_COMBO_FORMAT_INT);
     obs_property_list_add_int(type, "Spotlight", 0);
@@ -333,97 +330,77 @@ obs_properties_t *properties(void *data) {
     obs_property_list_add_int(type, "Directional", 2);
     obs_property_list_add_int(type, "Foliage", 3);
     obs_property_set_modified_callback(type, category_changed);
-    obs_property_set_long_description(
-        type, "Each effect remembers its own settings. Spotlight makes a local pool of light. Wash blends "
-              "color. Directional casts parallel light across an area. Foliage adds moving leaf shadows.");
-    obs_properties_add_text(p, "effect_help", "", OBS_TEXT_INFO);
-    auto *coverage =
-        obs_properties_add_list(p, "light_coverage", "Coverage", OBS_COMBO_TYPE_LIST, OBS_COMBO_FORMAT_FLOAT);
-    obs_property_list_add_float(coverage, "Source Size", 0);
-    obs_property_list_add_float(coverage, "Whole Scene", 1);
-    obs_property_set_modified_callback(coverage, controls_changed);
+    obs_property_set_long_description(type,
+        "Each effect remembers your edits. Rotate the source in the OBS preview to aim Wash or Directional.");
     auto *looks = obs_properties_create();
     obs_properties_add_group(p, "starting_look", "Starting Look", OBS_GROUP_NORMAL, looks);
-    auto *surface = obs_properties_create();
-    obs_properties_add_group(p, "light_shade", "Light & Shade", OBS_GROUP_NORMAL, surface);
-    auto *color = obs_properties_add_color(surface, "color", "Light Color");
-    obs_property_set_long_description(color, "The color of the light.");
-
-    auto *surface_group = obs_properties_add_bool(surface, "surface_lighting", "Light Surfaces");
-    auto *brightness = obs_properties_add_float_slider(surface, "brightness", "Intensity", 0, 2, .01);
-    obs_property_set_long_description(brightness, "Raise the illumination inside the light. Use Opacity to "
-                                                  "fade the complete treatment, including darkening.");
-    auto *wash = obs_properties_add_float_slider(surface, "wash_intensity", "Intensity", 0, 1, .001);
-    obs_property_set_long_description(wash,
-                                      "Set the strength of the wash. The curve gives finer control at low "
-                                      "values. Use Opacity to fade the complete brightening and darkening.");
-    auto *opacity = obs_properties_add_float_slider(surface, "opacity", "Opacity", 0, 1, .01);
-    obs_property_set_long_description(opacity,
-                                      "Fade all light, shade and rays together. 0 removes the effect.");
-    auto *darkness = obs_properties_add_float_slider(surface, "darkness", "Outside Darkness", 0, 8, .05);
-    obs_property_set_long_description(
-        darkness,
-        "Darken areas outside the Spotlight and inside its shadow. 0 leaves their brightness unchanged.");
-    obs_properties_add_color(surface, "leaf_shadow_color", "Shadow Color");
-    obs_properties_add_float_slider(surface, "leaf_shadow_level", "Shade Brightness", 0, 1, .01);
-    auto *edge = obs_properties_add_color(surface, "edge_color", "Transition Color");
-    obs_property_set_long_description(edge, "Color along a Spotlight edge or through partly lit leaves. "
-                                            "Transition Tint sets the foliage amount.");
-    obs_properties_add_float_slider(surface, "leaf_edge_amount", "Transition Tint", 0, 1, .01);
-    obs_properties_add_color(surface, "leaf_tint", "Reflected Color");
-    obs_properties_add_float_slider(surface, "leaf_variation", "Reflected Color Amount", 0, 1, .01);
-    obs_properties_add_float_slider(surface, "leaf_shadow_variation", "Shade Variation", 0, 1, .01);
-    obs_property_set_modified_callback(surface_group, controls_changed);
-    obs_property_set_long_description(
-        surface_group, "Change the lighting on scene objects. Turn off to show rays alone. In Source "
-                       "Controls, Receive Glowbox Light adjusts this treatment for each object.");
-
-    obs_properties_add_float_slider(surface, "pattern_amount", "Pattern Strength", 0, 1, .01);
-    auto *leaves = obs_properties_create();
-    auto *start = obs_properties_add_list(looks, "canopy_start", "Apply Starting Look", OBS_COMBO_TYPE_LIST,
+    auto *start = obs_properties_add_list(looks, "canopy_start", "Starting Look", OBS_COMBO_TYPE_LIST,
                                           OBS_COMBO_FORMAT_INT);
     obs_property_list_add_int(start, "Choose a starting point", 0);
     int id = 0;
     for (const char *name :
          {"Default Canopy", "Soft Canopy", "Fine Branches", "Broad Foliage", "Open Boughs", "Layered Shade"})
         obs_property_list_add_int(start, name, ++id);
-    obs_property_set_modified_callback(start, canopy_preset);
-    obs_property_set_long_description(
-        start,
-        "Replace the canopy layout and lighting colors with a starting look. Wind settings stay unchanged.");
+    obs_property_set_long_description(start,
+        "Apply Starting Look replaces the canopy layout, colors and some light settings. It keeps the current wind.");
+    obs_properties_add_button2(looks, "apply_canopy", "Apply Starting Look", canopy_preset, nullptr);
+    auto *surface = obs_properties_create();
+    obs_properties_add_group(p, "light_shade", "Light && Shade", OBS_GROUP_NORMAL, surface);
+    auto *opacity = obs_properties_add_float_slider(surface, "opacity", "Opacity", 0, 1, .01);
+    obs_property_set_long_description(opacity,
+        "Fades the whole light, including shade and rays. Intensity adjusts the light on surfaces.");
+    obs_properties_add_color(surface, "color", "Light Color");
+
+    auto *surface_group = obs_properties_add_bool(surface, "surface_lighting", "Light Surfaces");
+    obs_properties_add_float_slider(surface, "brightness", "Intensity", 0, 2, .01);
+    obs_properties_add_float_slider(surface, "wash_intensity", "Intensity", 0, 1, .001);
+    obs_properties_add_float_slider(surface, "darkness", "Outside Darkness", 0, 8, .05);
+    obs_property_set_modified_callback(surface_group, controls_changed);
+    obs_property_set_long_description(surface_group,
+        "Turn off Light Surfaces to show rays alone.");
+
+    auto *shape = obs_properties_create();
+    auto *coverage =
+        obs_properties_add_list(shape, "light_coverage", "Coverage", OBS_COMBO_TYPE_LIST, OBS_COMBO_FORMAT_FLOAT);
+    obs_property_list_add_float(coverage, "Source Size", 0);
+    obs_property_list_add_float(coverage, "Whole Scene", 1);
+    obs_property_set_modified_callback(coverage, controls_changed);
+    obs_properties_add_float_slider(shape, "softness", "Edge Softness", .01, 1, .01);
+    auto *shape_group = obs_properties_add_group(p, "shape", "Coverage && Shape", OBS_GROUP_NORMAL, shape);
+    obs_property_set_long_description(shape_group,
+        "Resize the source in OBS to change its reach. Rotate Directional to aim the beam or Spotlight to aim its tilt.");
+
+    obs_properties_add_float_slider(shape, "tilt", "Tilt", 0, 80, 1);
+    obs_properties_add_float_slider(shape, "falloff", "Distance Fade", 0, 1, .01);
+    auto *refinements = obs_properties_create();
+    obs_properties_add_group(p, "color_refinements", "Color Refinements", OBS_GROUP_NORMAL, refinements);
+    obs_properties_add_color(refinements, "leaf_shadow_color", "Shadow Color");
+    obs_properties_add_float_slider(refinements, "leaf_shadow_level", "Shade Brightness", 0, 1, .01);
+    obs_properties_add_color(refinements, "edge_color", "Transition Color");
+    obs_properties_add_float_slider(refinements, "leaf_edge_amount", "Transition Tint", 0, 1, .01);
+    obs_properties_add_color(refinements, "leaf_tint", "Reflected Color");
+    obs_properties_add_float_slider(refinements, "leaf_variation", "Reflected Color Amount", 0, 1, .01);
+    obs_properties_add_float_slider(refinements, "leaf_shadow_variation", "Shade Variation", 0, 1, .01);
+    auto *leaves = obs_properties_create();
+    obs_properties_add_float_slider(leaves, "pattern_amount", "Pattern Strength", 0, 1, .01);
     obs_properties_add_float_slider(leaves, "canopy_scale", "Pattern Scale", .5, 2, .01);
     obs_properties_add_float_slider(leaves, "canopy_coverage", "Canopy Coverage", 0, 1, .01);
     obs_properties_add_float_slider(leaves, "leaf_softness", "Shadow Softness", 0, 1, .01);
-    obs_properties_add_float_slider(leaves, "leaf_depth", "Leaf Layer Depth", 0, 1, .01);
-    obs_properties_add_button(leaves, "canopy_shuffle", "New Canopy", shuffle_canopy);
+    obs_properties_add_float_slider(leaves, "leaf_depth", "Leaf Layer Variation", 0, 1, .01);
+    obs_properties_add_button2(leaves, "canopy_shuffle", "New Canopy", shuffle_canopy, nullptr);
     obs_properties_add_group(p, "leaf_controls", "Canopy", OBS_GROUP_NORMAL, leaves);
+    auto *rays = obs_properties_create();
+    obs_properties_add_float_slider(rays, "rays", "Amount", 0, 1, .01);
+    obs_properties_add_float_slider(rays, "ray_width", "Width", .05, 1, .01);
+    obs_properties_add_float_slider(rays, "ray_movement", "Drift Speed", 0, 1, .01);
+    auto *rays_group = obs_properties_add_group(p, "rays_controls", "Rays", OBS_GROUP_NORMAL, rays);
+    obs_property_set_long_description(rays_group,
+        "The selected Subject stays in front of rays. For other sources, adjust Light Rays in Source Controls.");
     auto *motion = obs_properties_create();
     obs_properties_add_group(p, "leaf_motion", "Wind", OBS_GROUP_NORMAL, motion);
     obs_properties_add_float_slider(motion, "leaf_speed", "Wind Speed", 0, 1, .01);
     obs_properties_add_float_slider(motion, "leaf_sway", "Wind Strength", 0, 1, .01);
     obs_properties_add_float_slider(motion, "leaf_shimmer", "Leaf Flutter", 0, 1, .01);
-    auto *shape = obs_properties_create();
-    auto *softness = obs_properties_add_float_slider(shape, "softness", "Edge Softness", .01, 1, .01);
-    obs_property_set_long_description(softness,
-                                      "Soften the edge of the light's area. This also affects rays. ");
-    auto *shape_group = obs_properties_add_group(p, "shape", "Shape", OBS_GROUP_NORMAL, shape);
-    obs_property_set_long_description(
-        shape_group, "Resize the source to change coverage. Rotate Wash or Directional to cast from the top "
-                     "of its box toward the bottom. Spotlight rotation changes the direction of Tilt.");
-
-    auto *rays = obs_properties_create();
-    auto *amount = obs_properties_add_float_slider(rays, "rays", "Amount", 0, 1, .01);
-    obs_property_set_long_description(
-        amount, "Show light in the air behind the subject. 0 hides rays. Opacity fades the whole light.");
-    auto *width = obs_properties_add_float_slider(rays, "ray_width", "Width", .05, 1, .01);
-    obs_property_set_long_description(
-        width, "Set the width of individual rays. Resize the source in OBS to change the area they cover.");
-    auto *movement = obs_properties_add_float_slider(rays, "ray_movement", "Drift Speed", 0, 1, .01);
-    obs_property_set_long_description(movement, "Set how quickly the ray pattern drifts. 0 keeps it still.");
-    auto *rays_group = obs_properties_add_group(p, "rays_controls", "Rays", OBS_GROUP_NORMAL, rays);
-    obs_property_set_long_description(
-        rays_group, "Rays stay behind the selected subject. Receive Rays in Source Controls keeps other "
-                    "sources clear. Rays are available for Wash, Spotlight and Directional.");
     auto *advanced = obs_properties_add_bool(p, "advanced", "Show Advanced Controls");
     obs_property_set_modified_callback(advanced, controls_changed);
     auto *advanced_controls = obs_properties_create();
@@ -438,16 +415,10 @@ obs_properties_t *properties(void *data) {
     obs_properties_add_float_slider(advanced_controls, "motion_drift", "Ray Sway", 0, 1, .01);
     obs_properties_add_float_slider(advanced_controls, "motion_opposing", "Crossing Rays", 0, 1, .01);
     obs_properties_add_float_slider(advanced_controls, "motion_fading", "Ray Fading", 0, 1, .01);
-    auto *tilt = obs_properties_add_float_slider(advanced_controls, "tilt", "Tilt", 0, 80, 1);
-    obs_property_set_long_description(
-        tilt, "Tilt the Spotlight beam. Rotate the source in OBS to change the direction of the tilt.");
-    auto *fade = obs_properties_add_float_slider(advanced_controls, "falloff", "Distance Fade", 0, 1, .01);
-    obs_property_set_long_description(
-        fade, "Fade light and rays with distance.  0 keeps the light even along its path.");
     auto *variation =
         obs_properties_add_float_slider(advanced_controls, "ray_detail", "Variation", 0, 1, .01);
     obs_property_set_long_description(variation,
-                                      "Break the light into uneven rays. 0 produces an even haze.");
+        "At 0, rays form a smooth haze. For moving individual Wash or Directional rays, raise Amount, Variation and Drift Speed.");
     auto *blend = obs_properties_add_list(advanced_controls, "wash_blend", "Blend Mode", OBS_COMBO_TYPE_LIST,
                                           OBS_COMBO_FORMAT_INT);
     obs_property_list_add_int(blend, "Add", 0);
@@ -457,35 +428,12 @@ obs_properties_t *properties(void *data) {
     const struct {
         const char *key, *help;
     } help[] = {
-        {"pattern_amount", "Fade the patterned surface lighting."},
-        {"leaf_shadow_color", "The color of light in shaded areas."},
-        {"canopy_scale", "Resize the pattern. Move can animate this without regenerating the branches."},
-        {"canopy_rotation",
-         "Turn the pattern inside the Light source. Source rotation also turns the whole light."},
-        {"canopy_coverage", "Grow the connected canopy across the scene. 1 gives full coverage. This changes "
-                            "structure; animate Opacity or Pattern Scale with Move for a continuous change."},
-        {"canopy_curve", "Bend the branches while keeping their leaves attached."},
-        {"canopy_forks", "Add smaller branches to the canopy."},
-        {"canopy_clumping", "Gather leaves into denser groups with open gaps between them."},
-        {"canopy_leaf_size", "Change individual leaves. Pattern Scale resizes the whole pattern."},
-        {"canopy_seed", "Save this number and the other foliage settings to recreate the same canopy. New "
-                        "Canopy changes only this number."},
-        {"canopy_shuffle", "Try another arrangement while keeping your colours, wind and other settings."},
-        {"leaf_softness", "Blur the leaf shadows. Lower values show sharper leaves."},
-        {"leaf_speed", "Set how fast the canopy moves. 0 pauses it in place."},
-        {"leaf_depth",
-         "Vary shadow softness and wind across the canopy. Higher values add distance between leaf layers."},
-        {"leaf_shadow_variation",
-         "Deepen ambient shade beneath denser foliage. Does not make leaves transparent."},
-        {"leaf_sway", "How far branches and leaf clusters move."},
-        {"leaf_shimmer", "Small leaf movements that change the light gaps."},
-        {"leaf_variation", "Add soft reflected colour near the light gaps."},
-        {"leaf_tint", "The reflected colour from surrounding leaves."},
-        {"leaf_shadow_level", "Keep more or less light in the shade. This does not change leaf density."},
-        {"leaf_edge_amount", "Blend Transition Color through broad, partly lit areas. 0 removes the tint."},
-        {"motion_drift", "Let rays sway sideways."},
-        {"motion_opposing", "Let some rays drift in the opposite direction."},
-        {"motion_fading", "Let individual rays fade out and reappear."}};
+        {"canopy_coverage", "Changing coverage rebuilds the branches. For a smooth Move transition, animate Opacity or Pattern Scale."},
+        {"canopy_shuffle", "Picks a new branch layout and keeps the current colors and wind."},
+        {"leaf_speed", "Raise Wind Strength or Leaf Flutter above 0 to see movement."},
+        {"leaf_depth", "Varies shadow softness and wind movement between leaf layers."},
+        {"motion_opposing", "Requires Ray Sway as well as Amount, Variation and Drift Speed above 0."}
+    };
     for (const auto &entry : help)
         obs_property_set_long_description(obs_properties_get(p, entry.key), entry.help);
     auto *s = data ? obs_source_get_settings(light_source(data)) : obs_data_create();
@@ -595,10 +543,20 @@ struct Connection {
     std::vector<std::string> messages;
     unsigned scenes = 0;
 };
+struct CompositorSearch {
+    bool blocked = false;
+    bool connected = false;
+};
 void find_compositor(obs_source_t *, obs_source_t *filter, void *data) {
-    if (!strcmp(obs_source_get_unversioned_id(filter), "glowbox_compositor_filter") &&
-        obs_source_enabled(filter) && obs_filter_get_target(filter) == obs_filter_get_parent(filter))
-        *static_cast<bool *>(data) = true;
+    auto &search = *static_cast<CompositorSearch *>(data);
+    if (search.connected || search.blocked)
+        return;
+    if (!obs_source_enabled(filter) || (obs_source_get_output_flags(filter) & OBS_SOURCE_VIDEO) == 0)
+        return;
+    if (!strcmp(obs_source_get_unversioned_id(filter), "glowbox_compositor_filter"))
+        search.connected = true;
+    else
+        search.blocked = true;
 }
 bool inspect_connection(void *data, obs_source_t *source) {
     auto &c = *static_cast<Connection *>(data);
@@ -613,10 +571,10 @@ bool inspect_connection(void *data, obs_source_t *source) {
         return true;
     ++c.scenes;
     const std::string name = obs_source_get_name(source);
-    bool connected = false;
-    obs_source_enum_filters(source, find_compositor, &connected);
-    if (!connected)
-        c.messages.push_back(name + ": add and enable Glowbox Compositor first in the scene's filter list.");
+    CompositorSearch compositor{};
+    obs_source_enum_filters(source, find_compositor, &compositor);
+    if (!compositor.connected)
+        c.messages.push_back(name + ": add and enable Glowbox Compositor above any active filters in the scene's filter list.");
     else if (!s.source || s.radius <= 0)
         c.messages.push_back(name + ": remove cropping and give the Light source a nonzero size.");
     else if (s.source != c.light)
@@ -759,14 +717,17 @@ bool resolve_scene_light(Compositor *f, obs_scene_t *scene) {
     return true;
 }
 SceneLightScope::SceneLightScope(Compositor *f, obs_scene_t *scene)
-    : filter(f), lighting(f->lighting), layers(f->wants_layers), shadow_follow(f->shadow_follow) {
-    if (!f->scene_capture_callback)
+    : filter(f), lighting(f->lighting), layers(f->wants_layers) {
+    if (!f->scene_capture_callback) {
+        f->wants_layers = f->authored_wants_layers.load(std::memory_order_acquire);
         resolve_scene_light(f, scene);
+    }
 }
 SceneLightScope::~SceneLightScope() {
     filter->lighting = lighting;
-    filter->wants_layers = layers;
-    filter->shadow_follow = shadow_follow;
+    filter->wants_layers = filter->scene_capture_callback
+        ? layers
+        : filter->authored_wants_layers.load(std::memory_order_acquire);
 }
 void register_light_source() {
     obs_source_info info{};
