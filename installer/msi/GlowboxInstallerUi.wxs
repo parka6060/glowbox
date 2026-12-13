@@ -6,11 +6,11 @@
       <TextStyle Id="GlowboxBody" FaceName="Tahoma" Size="8" />
       <TextStyle Id="GlowboxHeading" FaceName="Tahoma" Size="12" />
       <Property Id="DefaultUIFont" Value="GlowboxBody" />
-      <Property Id="ErrorDialog" Value="ErrorDlg" />
+      <Property Id="ErrorDialog" Value="GlowboxErrorDlg" />
       <Property Id="GlowboxAction" Value="Install" />
       <Property Id="GlowboxFilesInUseChoice" Value="UseRM" />
 
-      <Dialog Id="VerifyReadyDlg" Width="384" Height="234" Title="Glowbox Setup" TrackDiskSpace="yes">
+      <Dialog Id="GlowboxVerifyReadyDlg" Width="384" Height="234" Title="Glowbox Setup" TrackDiskSpace="yes">
         <Control Id="Begin" Type="PushButton" X="247" Y="207" Width="66" Height="17" Text="[GlowboxAction]" Default="yes" ElevationShield="yes">
           <Publish Event="ReinstallMode" Value="ecmus">GlowboxAction="Repair"</Publish>
           <Publish Event="Reinstall" Value="All">GlowboxAction="Repair"</Publish>
@@ -41,13 +41,13 @@
           <Condition Action="show">Installed</Condition>
         </Control>
         <Control Id="Cancel" Type="PushButton" X="318" Y="207" Width="56" Height="17" Text="Cancel" Cancel="yes">
-          <Publish Event="SpawnDialog" Value="CancelDlg">1</Publish>
+          <Publish Event="SpawnDialog" Value="GlowboxCancelDlg">1</Publish>
         </Control>
       </Dialog>
 
-      <Dialog Id="ProgressDlg" Width="384" Height="234" Title="Glowbox Setup" Modeless="yes">
+      <Dialog Id="GlowboxProgressDlg" Width="384" Height="234" Title="Glowbox Setup" Modeless="yes">
         <Control Id="Cancel" Type="PushButton" X="318" Y="207" Width="56" Height="17" Text="Cancel" Cancel="yes">
-          <Publish Event="SpawnDialog" Value="CancelDlg">1</Publish>
+          <Publish Event="SpawnDialog" Value="GlowboxCancelDlg">1</Publish>
         </Control>
         <?include Portrait.wxi?>
         <Control Id="InstallTitle" Type="Text" X="201" Y="72" Width="173" Height="30" Text="{\GlowboxHeading}Installing Glowbox">
@@ -89,7 +89,7 @@
       <Dialog Id="GlowboxMaintenance" Width="384" Height="234" Title="Glowbox Setup">
         <Control Id="Repair" Type="PushButton" X="201" Y="207" Width="53" Height="17" Text="&amp;Repair" Default="yes">
           <Publish Property="GlowboxAction" Value="Repair">1</Publish>
-          <Publish Event="NewDialog" Value="VerifyReadyDlg">1</Publish>
+          <Publish Event="NewDialog" Value="GlowboxVerifyReadyDlg">1</Publish>
           <Condition Action="disable">ARPNOREPAIR</Condition>
         </Control>
         <?include Portrait.wxi?>
@@ -97,15 +97,15 @@
         <Control Id="Description" Type="Text" X="201" Y="106" Width="173" Height="70" Text="Repair the plugin files or remove Glowbox from OBS." />
         <Control Id="Remove" Type="PushButton" X="259" Y="207" Width="54" Height="17" Text="&amp;Remove">
           <Publish Property="GlowboxAction" Value="Remove">1</Publish>
-          <Publish Event="NewDialog" Value="VerifyReadyDlg">1</Publish>
+          <Publish Event="NewDialog" Value="GlowboxVerifyReadyDlg">1</Publish>
           <Condition Action="disable">ARPNOREMOVE</Condition>
         </Control>
         <Control Id="Cancel" Type="PushButton" X="318" Y="207" Width="56" Height="17" Text="Cancel" Cancel="yes">
-          <Publish Event="SpawnDialog" Value="CancelDlg">1</Publish>
+          <Publish Event="SpawnDialog" Value="GlowboxCancelDlg">1</Publish>
         </Control>
       </Dialog>
 
-      <Dialog Id="ResumeDlg" Width="384" Height="234" Title="Glowbox Setup" TrackDiskSpace="yes">
+      <Dialog Id="GlowboxResumeDlg" Width="384" Height="234" Title="Glowbox Setup" TrackDiskSpace="yes">
         <Control Id="Resume" Type="PushButton" X="247" Y="207" Width="66" Height="17" Text="Resume" Default="yes" ElevationShield="yes">
           <?include ConfirmDiskSpace.wxi?>
         </Control>
@@ -113,25 +113,26 @@
         <Control Id="Title" Type="Text" X="201" Y="72" Width="173" Height="30" Text="{\GlowboxHeading}Resume setup" />
         <Control Id="Description" Type="Text" X="201" Y="106" Width="173" Height="70" Text="Continue the interrupted Glowbox installation." />
         <Control Id="Cancel" Type="PushButton" X="318" Y="207" Width="56" Height="17" Text="Cancel" Cancel="yes">
-          <Publish Event="SpawnDialog" Value="CancelDlg">1</Publish>
+          <Publish Event="SpawnDialog" Value="GlowboxCancelDlg">1</Publish>
         </Control>
       </Dialog>
 
       <?include InstallerMessages.wxi?>
+      <UIRef Id="WixUI_ErrorProgressText" />
       <InstallUISequence>
         <Show Dialog="GlowboxSetupBlocked" Before="LaunchConditions">$(var.Blocked)</Show>
-        <Show Dialog="VerifyReadyDlg" Sequence="1296">NOT Installed</Show>
+        <Show Dialog="GlowboxVerifyReadyDlg" Sequence="1296">NOT Installed</Show>
         <Show Dialog="GlowboxMaintenance" Sequence="1297">Installed AND NOT (RESUME OR Preselected)</Show>
-        <Show Dialog="ResumeDlg" Sequence="1298">Installed AND (RESUME OR Preselected)</Show>
-        <Show Dialog="ProgressDlg" Before="ExecuteAction" />
+        <Show Dialog="GlowboxResumeDlg" Sequence="1298">Installed AND (RESUME OR Preselected)</Show>
+        <Show Dialog="GlowboxProgressDlg" Before="ExecuteAction" />
         <Show Dialog="GlowboxFinish" OnExit="success" />
-        <Show Dialog="UserExit" OnExit="cancel">NOT GlowboxBlocked</Show>
-        <Show Dialog="FatalError" OnExit="error" />
+        <Show Dialog="GlowboxUserExit" OnExit="cancel">NOT GlowboxBlocked</Show>
+        <Show Dialog="GlowboxFatalError" OnExit="error" />
       </InstallUISequence>
       <AdminUISequence>
         <Show Dialog="GlowboxFinish" OnExit="success" />
-        <Show Dialog="UserExit" OnExit="cancel" />
-        <Show Dialog="FatalError" OnExit="error" />
+        <Show Dialog="GlowboxUserExit" OnExit="cancel" />
+        <Show Dialog="GlowboxFatalError" OnExit="error" />
       </AdminUISequence>
     </UI>
   </Fragment>

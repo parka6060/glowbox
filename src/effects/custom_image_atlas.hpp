@@ -22,9 +22,11 @@ struct CustomImageAtlasData {
     uint32_t height = 0;
     unsigned image_count = 0;
     unsigned empty_tiles = 0; // One bit per image with no visible atlas texels.
+    unsigned skipped_count = 0;
     uint64_t revision = 0;
     std::string signature;
     std::string error;
+    std::string first_skipped_path;
     // RGBA8 premultiplied linear values encoded with sRGB transfer on RGB for hardware sRGB sampling.
     std::vector<uint8_t> pixels;
     // Per image: eight horizontal RG16F tiles (coverage and wide halo).

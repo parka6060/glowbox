@@ -1,6 +1,7 @@
 #include "plugin_registration.hpp"
 #include "compositor/compositor.hpp"
 #include "effects/atmosphere.hpp"
+#include "scene/capture_bounds.hpp"
 
 namespace glowbox {
 static thread_local obs_source_t *layer_seed = nullptr;
@@ -35,11 +36,39 @@ static obs_source_t *layer_input(LayerView *view) {
     if (view->coverage_input) return view->coverage_input;
     return view->transition ? view->transition : view->original;
 }
+static uint32_t clamped_layer_axis(const LayerView *v, uint32_t raw_axis, int crop_first, int crop_second) {
+    if (!v || !raw_axis)
+        return raw_axis;
+    const int64_t crop_sum = int64_t(std::max(0, crop_first)) + int64_t(std::max(0, crop_second));
+    return int64_t(raw_axis) > crop_sum ? std::max(1u, uint32_t(int64_t(raw_axis) - crop_sum)) : 1u;
+}
 static uint32_t layer_width(void *data) {
-    return obs_source_get_width(layer_input(static_cast<LayerView *>(data)));
+    auto *v = static_cast<LayerView *>(data);
+    uint32_t raw_w = obs_source_get_width(layer_input(v));
+    const uint32_t raw_h = obs_source_get_height(layer_input(v));
+    if (v->coverage_input)
+        return raw_w ? raw_w : obs_source_get_width(v->original);
+    if (!raw_w || !raw_h || v->capture_filter)
+        return raw_w;
+    if (!v->clamped_capture && !clamp_capture_extent(raw_w, raw_h, v->capture_axis_limit).clamped)
+        return raw_w;
+    const uint32_t vis_w = clamped_layer_axis(v, raw_w, v->raw_crop.left, v->raw_crop.right);
+    const uint32_t vis_h = clamped_layer_axis(v, raw_h, v->raw_crop.top, v->raw_crop.bottom);
+    return clamp_capture_extent(vis_w, vis_h, v->capture_axis_limit).width;
 }
 static uint32_t layer_height(void *data) {
-    return obs_source_get_height(layer_input(static_cast<LayerView *>(data)));
+    auto *v = static_cast<LayerView *>(data);
+    const uint32_t raw_w = obs_source_get_width(layer_input(v));
+    const uint32_t raw_h = obs_source_get_height(layer_input(v));
+    if (v->coverage_input)
+        return raw_h ? raw_h : obs_source_get_height(v->original);
+    if (!raw_w || !raw_h || v->capture_filter)
+        return raw_h;
+    if (!v->clamped_capture && !clamp_capture_extent(raw_w, raw_h, v->capture_axis_limit).clamped)
+        return raw_h;
+    const uint32_t vis_w = clamped_layer_axis(v, raw_w, v->raw_crop.left, v->raw_crop.right);
+    const uint32_t vis_h = clamped_layer_axis(v, raw_h, v->raw_crop.top, v->raw_crop.bottom);
+    return clamp_capture_extent(vis_w, vis_h, v->capture_axis_limit).height;
 }
 struct LayerMatrixScope {
     LayerMatrixScope() {
@@ -74,37 +103,70 @@ static void layer_render(void *data, gs_effect_t *) {
     collect_atmosphere_layer(v);
     const vec2 coverage_weights = v->capture_mode == LayerCaptureMode::AtmosphereCoverage
         ? atmosphere_coverage_weights(v) : vec2{};
-    if ((!v->mask && v->capture_mode == LayerCaptureMode::None && v->color_match_amount == 0 && !has_color_adjustment(v->treatment) && v->treatment.reactive == 0) || !v->effect) {
+    const uint32_t source_width = obs_source_get_width(layer_input(v));
+    const uint32_t source_height = obs_source_get_height(layer_input(v));
+    const bool clamp_eligible = !v->viewport_capture && !v->coverage_input;
+    const bool needs_clamp = clamp_eligible &&
+        ((!v->capture_filter && v->clamped_capture) ||
+         clamp_capture_extent(source_width, source_height, v->capture_axis_limit).clamped);
+    const bool pass_through = !v->mask && v->capture_mode == LayerCaptureMode::None &&
+        v->color_match_amount == 0 && !has_color_adjustment(v->treatment) &&
+        v->treatment.reactive == 0 && (!needs_clamp || v->capture_filter != nullptr);
+    if (pass_through || !v->effect) {
         render_layer_input(v);
         v->rendering = false;
         return;
     }
     const bool custom = has_color_adjustment(v->treatment) ||
                         v->treatment.reactive > 0;
-    const uint32_t source_width = layer_width(v), source_height = layer_height(v);
-    uint32_t w = source_width, h = source_height;
+    const bool use_raw_crop = needs_clamp && !v->capture_filter;
+    const uint32_t vis_w = use_raw_crop ? clamped_layer_axis(v, source_width, v->raw_crop.left, v->raw_crop.right) : source_width;
+    const uint32_t vis_h = use_raw_crop ? clamped_layer_axis(v, source_height, v->raw_crop.top, v->raw_crop.bottom) : source_height;
+    uint32_t w = vis_w, h = vis_h;
+    bool clamped_this_frame = needs_clamp;
+    if (needs_clamp) {
+        const auto clamped = clamp_capture_extent(vis_w, vis_h, v->capture_axis_limit);
+        w = clamped.width;
+        h = clamped.height;
+        if (v->capture_clamp_logged_limit != v->capture_axis_limit) {
+            const char *src_name = obs_source_get_name(v->original);
+            auto *owner_parent = (v->owner && v->owner->source) ? obs_filter_get_parent(v->owner->source) : nullptr;
+            const char *scene_name = owner_parent ? obs_source_get_name(owner_parent) : nullptr;
+            blog(LOG_INFO, "[Glowbox] Clamped oversized layer '%s' on scene '%s' from %u x %u to %u x %u",
+                 src_name && *src_name ? src_name : "unknown",
+                 scene_name && *scene_name ? scene_name : "unknown", source_width, source_height, w, h);
+            v->capture_clamp_logged_limit = v->capture_axis_limit;
+        }
+    } else {
+        v->capture_clamp_logged_limit = 0;
+    }
     matrix4 incoming;
     gs_matrix_get(&incoming);
-    if (v->mask && v->owner && v->owner->scene_capture_callback && v->owner->rim_boundary_mask &&
-        !v->viewport_capture &&
-        gs_get_render_target() == gs_texrender_get_texture(v->owner->rim_boundary_mask)) {
-        v->rim_replay_matrix = incoming;
-        v->rim_replay_matrix_valid = true;
-    }
     if (v->viewport_capture) {
         gs_rect viewport{};
         gs_get_viewport(&viewport);
-        w = uint32_t(std::max(viewport.cx, 0));
-        h = uint32_t(std::max(viewport.cy, 0));
+        const auto clamped_vp = clamp_capture_extent(uint32_t(std::max(viewport.cx, 0)),
+                                                     uint32_t(std::max(viewport.cy, 0)),
+                                                     v->capture_axis_limit);
+        w = clamped_vp.width;
+        h = clamped_vp.height;
     }
     if (!w || !h || !source_width || !source_height) {
         v->rendering = false;
         return;
     }
+    const uint32_t expected_draw_w = w, expected_draw_h = h;
     bool srgb = gs_framebuffer_srgb_enabled();
     gs_enable_framebuffer_srgb(false);
     gs_blend_state_push();
-    gs_blend_function(GS_BLEND_ONE, GS_BLEND_INVSRCALPHA);
+    if (v->viewport_capture || v->coverage_input) {
+        gs_blend_op(GS_BLEND_OP_ADD);
+        gs_blend_function(GS_BLEND_ONE, GS_BLEND_INVSRCALPHA);
+    } else {
+        // Match obs-scene's scene item capture state so straight-alpha sources premultiply once
+        // and non-Normal blend ops cannot corrupt the cleared capture target.
+        gs_reset_blend_state();
+    }
     if (!v->capture)
         v->capture = gs_texrender_create(GS_RGBA, GS_ZS_NONE);
     // Reuse raw pixels within one composition.
@@ -121,6 +183,27 @@ static void layer_render(void *data, gs_effect_t *) {
         if (v->capture)
             gs_texrender_reset(v->capture);
         ok = v->capture && gs_texrender_begin(v->capture, w, h);
+        if (!ok && v->capture && v->capture_axis_limit > capture_fallback_axis &&
+            std::max(w, h) > capture_fallback_axis) {
+            v->capture_axis_limit = capture_fallback_axis;
+            const auto retry = clamp_capture_extent(v->viewport_capture ? w : vis_w,
+                                                    v->viewport_capture ? h : vis_h,
+                                                    v->capture_axis_limit);
+            w = retry.width;
+            h = retry.height;
+            clamped_this_frame = !v->viewport_capture;
+            gs_texrender_reset(v->capture);
+            ok = gs_texrender_begin(v->capture, w, h);
+            if (ok && v->capture_clamp_logged_limit != v->capture_axis_limit) {
+                const char *src_name = obs_source_get_name(v->original);
+                auto *owner_parent = (v->owner && v->owner->source) ? obs_filter_get_parent(v->owner->source) : nullptr;
+                const char *scene_name = owner_parent ? obs_source_get_name(owner_parent) : nullptr;
+                blog(LOG_INFO, "[Glowbox] Latched fallback clamp on layer '%s' (scene '%s') from %u x %u to %u x %u",
+                     src_name && *src_name ? src_name : "unknown",
+                     scene_name && *scene_name ? scene_name : "unknown", source_width, source_height, w, h);
+                v->capture_clamp_logged_limit = v->capture_axis_limit;
+            }
+        }
         if (ok) {
             vec4 clear;
             vec4_zero(&clear);
@@ -129,7 +212,12 @@ static void layer_render(void *data, gs_effect_t *) {
             // replay needs the caller's model to retain its exact pixel coverage.
             if (v->viewport_capture)
                 gs_matrix_set(&incoming);
-            else
+            else if (clamped_this_frame) {
+                const float crop_l = use_raw_crop ? float(std::max(0, v->raw_crop.left)) : 0.f;
+                const float crop_t = use_raw_crop ? float(std::max(0, v->raw_crop.top)) : 0.f;
+                gs_ortho(crop_l, crop_l + float(vis_w),
+                         crop_t, crop_t + float(vis_h), -100, 100);
+            } else
                 gs_ortho(0, (float)w, 0, (float)h, -100, 100);
             render_layer_input(v);
             gs_texrender_end(v->capture);
@@ -185,14 +273,20 @@ static void layer_render(void *data, gs_effect_t *) {
             gs_effect_set_vec3(param("source_spotlight_weights", p ? p->source_spotlight_weights : nullptr), &weights);
         }
         if (v->capture_mode != LayerCaptureMode::None) {
-            float receiving = v->treatment.reactive_override >= 0 ? (emitter ? 0.f : v->treatment.reactive_override)
+            float color_receiving = v->treatment.reactive_override >= 0 ? (emitter ? 0.f : v->treatment.reactive_override)
                 : (v->is_treated_subject || (v->owner && v->owner->reactive_background)) ? 1.f : 0.f;
-            if (v->protection != SourceProtection::None) receiving = 0;
-            gs_effect_set_float(param("source_receive_amount", p ? p->source_receive_amount : nullptr), receiving);
+            float exposure_receiving = v->treatment.reactive_override >= 0 ? (emitter ? 0.f : v->treatment.reactive_override)
+                : (v->is_treated_subject || (v->owner && v->owner->exposure_background)) ? 1.f : 0.f;
+            if (v->protection != SourceProtection::None) {
+                color_receiving = 0;
+                exposure_receiving = 0;
+            }
+            const float spill_or_exposure =
+                (v->owner && v->owner->has_spill) ? std::max(v->treatment.receive, 0.f) : exposure_receiving;
+            gs_effect_set_float(param("source_receive_amount", p ? p->source_receive_amount : nullptr), color_receiving);
             gs_effect_set_float(param("protected_value", p ? p->protected_value : nullptr),
                                 v->protection != SourceProtection::None ? 1.f : 0.f);
-            gs_effect_set_float(param("spill_value", p ? p->spill_value : nullptr),
-                                std::max(v->treatment.receive, 0.f));
+            gs_effect_set_float(param("spill_value", p ? p->spill_value : nullptr), spill_or_exposure);
         }
         if (v->viewport_capture) {
             vec2 size = {float(source_width) / w, float(source_height) / h};
@@ -217,18 +311,32 @@ static void layer_render(void *data, gs_effect_t *) {
         }
         // Scene rendering resets blending to SRCALPHA. Coverage and captured RGB
         // are already premultiplied, so multiplying alpha again breaks overlaps.
-        if (v->viewport_capture || v->capture_mode != LayerCaptureMode::None || v->mask) {
+        const bool premultiplied_blend =
+            v->viewport_capture || v->capture_mode != LayerCaptureMode::None || v->mask || !v->capture_filter ||
+            v->blend_mode == OBS_BLEND_NORMAL;
+        if (premultiplied_blend) {
             gs_blend_state_push();
+            gs_blend_op(GS_BLEND_OP_ADD);
             gs_blend_function(GS_BLEND_ONE, GS_BLEND_INVSRCALPHA);
         }
+        const uint32_t draw_w = (v->capture_filter && clamped_this_frame) ? source_width : expected_draw_w;
+        const uint32_t draw_h = (v->capture_filter && clamped_this_frame) ? source_height : expected_draw_h;
+        if (v->mask && v->owner && v->owner->scene_capture_callback &&
+            !v->owner->scene_capture_discovering && v->owner->capturing_rim_boundary &&
+            !v->viewport_capture) {
+            v->rim_replay_placements.push_back({incoming, draw_w, draw_h});
+        }
         while (gs_effect_loop(v->effect, technique))
-            gs_draw_sprite(tex, 0, w, h);
-        if (v->viewport_capture || v->capture_mode != LayerCaptureMode::None || v->mask)
+            gs_draw_sprite(tex, 0, draw_w, draw_h);
+        if (premultiplied_blend)
             gs_blend_state_pop();
         gs_enable_framebuffer_srgb(srgb);
-    } else if (v->mask || v->capture_mode != LayerCaptureMode::None)
+    } else if (v->mask || v->capture_mode != LayerCaptureMode::None) {
+        v->failed_capture_width = w;
+        v->failed_capture_height = h;
+        v->failed_capture_stage = v->capture ? "gs_texrender_begin" : "gs_texrender_create";
         v->mask_capture_failed = true;
-    else
+    } else
         render_layer_input(v);
     v->rendering = false;
 }

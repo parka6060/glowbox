@@ -74,6 +74,7 @@ add_library(glowbox MODULE
 add_dependencies(glowbox glowbox_shaders)
 target_link_libraries(glowbox PRIVATE OBS::libobs Threads::Threads ${CMAKE_DL_LIBS})
 target_compile_features(glowbox PRIVATE cxx_std_17)
+target_compile_definitions(glowbox PRIVATE GLOWBOX_VERSION_TOKEN=${PROJECT_VERSION})
 target_include_directories(glowbox PRIVATE "${generated}" "${CMAKE_CURRENT_SOURCE_DIR}/src")
 target_compile_options(glowbox PRIVATE -Wall -Wextra -Wpedantic)
 set_target_properties(glowbox PROPERTIES PREFIX "" OUTPUT_NAME "glowbox"
@@ -81,6 +82,7 @@ set_target_properties(glowbox PROPERTIES PREFIX "" OUTPUT_NAME "glowbox"
 target_link_options(glowbox PRIVATE "LINKER:--no-undefined")
 
 install(TARGETS glowbox LIBRARY DESTINATION glowbox/bin/64bit)
+install(PROGRAMS "$<TARGET_FILE:glowbox>" DESTINATION glowbox)
 install(FILES "${generated}/compositor.effect" assets/loading.png assets/loading-failed.png assets/spinner.png DESTINATION glowbox/data)
 install(FILES assets/hearts-material.rg16f assets/stars-material.rg16f DESTINATION glowbox/data)
 install(FILES LICENSE DESTINATION glowbox)

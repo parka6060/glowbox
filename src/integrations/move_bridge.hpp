@@ -39,7 +39,10 @@ struct Bridge {
     gs_effect_t *fade_effect = nullptr;
     gs_texrender_t *placement_replay = nullptr;
     bool replay_placements = false, has_group_inputs = false, has_recursive_groups = false;
+    bool one_side_glowbox = false;
     std::vector<obs_source_t *> group_moves; // borrowed from tags
+    std::vector<DetachedAtmosphereEmitter> detached_emitters;
+    uint64_t detached_last_ns = 0, frame_seq = 0;
     uint64_t completed = 0, pair_start = 0;
 };
 } // namespace glowbox::move

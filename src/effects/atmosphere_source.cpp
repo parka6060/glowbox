@@ -23,6 +23,37 @@ void trigger_source_burst(ParticleSource *source) {
     source->each_emitter([](ParticleEmitter &emitter) { emitter.trigger(); });
 }
 
+void sync_custom_image_warning(ParticleSource *particles, bool custom_image) {
+    if (!particles)
+        return;
+    const std::string err = custom_image ? particles->images.error() : std::string();
+    const auto atlas = custom_image ? particles->images.snapshot() : nullptr;
+    const unsigned skipped = custom_image && atlas ? atlas->skipped_count : 0;
+    const std::string skipped_path = custom_image && atlas ? atlas->first_skipped_path : std::string();
+    const auto &s = particles->authored;
+    const std::string &selected_path = s.custom_image_source == 1 ? s.custom_image_folder : s.custom_image_path;
+    std::string signature;
+    if (!err.empty())
+        signature = err + "|" + selected_path;
+    else if (skipped > 0)
+        signature = "skipped:" + std::to_string(skipped) + "|" + skipped_path;
+    if (signature == particles->image_warning_signature)
+        return;
+    particles->image_warning_signature = signature;
+    if (signature.empty())
+        return;
+    const char *src_name = particles->source ? obs_source_get_name(particles->source) : nullptr;
+    if (!err.empty()) {
+        blog(LOG_WARNING, "[Glowbox] Atmosphere '%s' custom artwork failed ('%s'): %s",
+             src_name && *src_name ? src_name : "unknown",
+             selected_path.empty() ? "none" : selected_path.c_str(), err.c_str());
+    } else if (skipped > 0) {
+        blog(LOG_WARNING, "[Glowbox] Atmosphere '%s' skipped %u unreadable custom image(s) (first: '%s')",
+             src_name && *src_name ? src_name : "unknown", skipped,
+             skipped_path.empty() ? "unknown" : skipped_path.c_str());
+    }
+}
+
 void update_particles(void *data, obs_data_t *settings) {
     auto *source = static_cast<ParticleSource *>(data);
     std::lock_guard<std::mutex> lock(source->mutex);
@@ -30,9 +61,11 @@ void update_particles(void *data, obs_data_t *settings) {
     const auto authored = read_particle_settings(settings);
     source->authored = authored;
     source->each_emitter([&](ParticleEmitter &emitter) { emitter.set_settings(authored, source->showing); });
-    source->images.select(uses_custom_artwork(authored), authored.custom_image_source,
+    const bool custom_image = uses_custom_artwork(authored);
+    source->images.select(custom_image, authored.custom_image_source,
                           authored.custom_image_path, authored.custom_image_folder,
                           authored.symbol_style && is_symbol_shape(authored.shape));
+    sync_custom_image_warning(source, custom_image);
 }
 
 void tick_particles(void *data, float seconds) {
@@ -44,6 +77,7 @@ void tick_particles(void *data, float seconds) {
         std::lock_guard<std::mutex> lock(particles->mutex);
         const auto &s = particles->primary->settings;
         const bool custom_image = uses_custom_artwork(s);
+        sync_custom_image_warning(particles, custom_image);
         if (custom_image) {
             particles->custom_atlas_poll_timer += raw_seconds;
             if (particles->custom_atlas_poll_timer >= 1.5) {
@@ -133,6 +167,7 @@ struct AtmosphereCandidate {
     int64_t item_id;
     std::vector<int64_t> group_path;
     ParticleAreaRegion area;
+    bool continuous;
 };
 
 void gather_atmosphere_candidates(obs_scene_t *scene, std::vector<AtmosphereCandidate> &out,
@@ -165,10 +200,16 @@ void gather_atmosphere_candidates(obs_scene_t *scene, std::vector<AtmosphereCand
                 const int morph_mode = raw
                     ? int(std::clamp(obs_data_get_int(raw, "move_morph_mode"), 0LL, 2LL)) : 0;
                 std::string link_name = raw ? obs_data_get_string(raw, "move_link_name") : "";
+                bool continuous = true;
+                if (raw) {
+                    sync_particle_mode_bank(raw);
+                    continuous = read_particle_settings(raw).playback_mode == int(PlaybackMode::Continuous);
+                }
                 obs_data_release(raw);
                 const ParticleAreaRegion area = compute_particle_area_region(
                     placed, crop, context.scene_width, context.scene_height);
-                context.candidates.push_back({source, morph_mode, std::move(link_name), item, item_id, path, area});
+                context.candidates.push_back(
+                    {source, morph_mode, std::move(link_name), item, item_id, path, area, continuous});
             }
         } else if (obs_sceneitem_is_group(item)) {
             gather_atmosphere_candidates(obs_sceneitem_group_get_scene(item), context.candidates,
@@ -200,14 +241,28 @@ void resolve_scene_extent(obs_scene_t *sa, obs_scene_t *sz, uint32_t &width, uin
     if (!height) height = 1080;
 }
 
+std::shared_ptr<ParticleEmitter> emitter_for_move(ParticleSource &particles, obs_source_t *source,
+                                                  const Compositor *owner) {
+    if (owner && owner->atmosphere && source) {
+        const char *uuid = obs_source_get_uuid(source);
+        if (uuid && *uuid) {
+            for (const auto &binding : owner->atmosphere->emitters) {
+                if (binding.emitter && binding.source_uuid == uuid)
+                    return binding.emitter;
+            }
+        }
+    }
+    return particles.motion_for_move();
+}
+
 template <typename Read>
-bool read_atmosphere_source(obs_source_t *source, float subject_plane, Read read) {
+bool read_atmosphere_source(obs_source_t *source, float subject_plane, const Compositor *owner, Read read) {
     if (!is_atmosphere(source)) return false;
     auto *particles = static_cast<ParticleSource *>(obs_obj_get_data(source));
     if (!particles) return false;
     auto *raw = obs_source_get_settings(source);
     std::lock_guard<std::mutex> lock(particles->mutex);
-    auto emitter = particles->motion_for_move();
+    auto emitter = emitter_for_move(*particles, source, owner);
     if (!emitter) {
         obs_data_release(raw);
         return false;
@@ -312,27 +367,39 @@ AtmosphereMatch find_matched_atmosphere_pair(obs_scene_t *sa, obs_scene_t *sz) {
     for (auto it_a = a_list.rbegin(); it_a != a_list.rend(); ++it_a) {
         if (it_a->morph_mode != int(MoveMorphMode::CustomLinkName) || it_a->link_name.empty())
             continue;
-        for (auto it_b = b_list.rbegin(); it_b != b_list.rend(); ++it_b) {
-            if (it_b->morph_mode == int(MoveMorphMode::CustomLinkName) &&
-                it_b->link_name == it_a->link_name) {
-                return pair(*it_a, *it_b);
-            }
+        const auto matches_link = [&](const AtmosphereCandidate &cand) {
+            return cand.morph_mode == int(MoveMorphMode::CustomLinkName) && cand.link_name == it_a->link_name;
+        };
+        const auto count_a = std::count_if(a_list.begin(), a_list.end(), matches_link);
+        const auto count_b = std::count_if(b_list.begin(), b_list.end(), matches_link);
+        if (count_a != 1 || count_b != 1)
+            continue;
+        const auto it_b = std::find_if(b_list.begin(), b_list.end(), matches_link);
+        if (it_b != b_list.end()) {
+            if (auto matched = pair(*it_a, *it_b); matched.a && matched.b)
+                return matched;
         }
     }
 
-    // Otherwise auto-pair the topmost Atmosphere in each scene unless opted out.
-    const auto &top_a = a_list.back();
-    const auto &top_b = b_list.back();
-    if (top_a.morph_mode == int(MoveMorphMode::AutoMorph) &&
-        top_b.morph_mode == int(MoveMorphMode::AutoMorph)) {
-        return pair(top_a, top_b);
+    // Otherwise auto-pair the topmost Continuous Atmosphere in each scene unless opted out.
+    const auto find_top_continuous_auto = [](const std::vector<AtmosphereCandidate> &list) -> const AtmosphereCandidate * {
+        for (auto it = list.rbegin(); it != list.rend(); ++it) {
+            if (it->morph_mode == int(MoveMorphMode::AutoMorph) && it->continuous)
+                return &*it;
+        }
+        return nullptr;
+    };
+    if (const auto *top_a = find_top_continuous_auto(a_list)) {
+        if (const auto *top_b = find_top_continuous_auto(b_list))
+            return pair(*top_a, *top_b);
     }
     return {};
 }
 
 bool snapshot_atmosphere_source(obs_source_t *source, ParticleSettings &settings, ParticleMotion &motion,
-                                double &time, float &motion_speed, float subject_plane) {
-    return read_atmosphere_source(source, subject_plane, [&](const ParticleEmitter &particles) {
+                                double &time, float &motion_speed, float subject_plane,
+                                const Compositor *owner) {
+    return read_atmosphere_source(source, subject_plane, owner, [&](const ParticleEmitter &particles) {
         settings = particles.settings;
         motion = particles.motion;
         time = particles.time;
@@ -341,18 +408,33 @@ bool snapshot_atmosphere_source(obs_source_t *source, ParticleSettings &settings
 }
 
 bool snapshot_atmosphere_settings(obs_source_t *source, ParticleSettings &settings, float subject_plane) {
-    return read_atmosphere_source(source, subject_plane, [&](const ParticleEmitter &particles) {
-        settings = particles.settings;
-    });
+    if (!is_atmosphere(source)) return false;
+    auto *particles = static_cast<ParticleSource *>(obs_obj_get_data(source));
+    if (!particles) return false;
+    auto *raw = obs_source_get_settings(source);
+    std::lock_guard<std::mutex> lock(particles->mutex);
+    if (raw) {
+        sync_particle_mode_bank(raw);
+        const auto authored = read_particle_settings(raw);
+        if (!equal_particle_settings(authored, particles->authored))
+            particles->each_emitter([&](ParticleEmitter &e) { e.set_settings(authored, particles->showing); });
+        particles->authored = authored;
+        obs_data_release(raw);
+    }
+    settings = particles->authored;
+    if (subject_plane > 0.f && follows_subject(settings.depth_placement))
+        place_particle_depth(settings, subject_plane);
+    return true;
 }
 
 uint64_t handoff_atmosphere_motion(obs_source_t *target, const ParticleMotion &morphed, double time,
-                                   float motion_speed, const ParticleAreaRegion *target_area) {
+                                   float motion_speed, const ParticleAreaRegion *target_area,
+                                   const Compositor *owner) {
     if (!is_atmosphere(target)) return 0;
     auto *particles = static_cast<ParticleSource *>(obs_obj_get_data(target));
     if (!particles) return 0;
     std::lock_guard<std::mutex> lock(particles->mutex);
-    auto selected = particles->motion_for_move();
+    auto selected = emitter_for_move(*particles, target, owner);
     if (!selected) return 0;
     auto &emitter = *selected;
     emitter.time = time;
@@ -364,5 +446,86 @@ uint64_t handoff_atmosphere_motion(obs_source_t *target, const ParticleMotion &m
     emitter.motion.adopt_state(morphed, emitter.settings);
     ++emitter.revision;
     return emitter.motion.generation();
+}
+
+static void gather_scene_atmosphere_unique(obs_scene_t *scene, std::vector<obs_source_t *> &out) {
+    if (!scene) return;
+    obs_scene_enum_items(scene, [](obs_scene_t *, obs_sceneitem_t *item, void *data) {
+        if (!item_is_visible_or_hiding(item)) return true;
+        auto *list = static_cast<std::vector<obs_source_t *> *>(data);
+        auto *source = obs_sceneitem_get_source(item);
+        if (is_atmosphere(source)) {
+            if (std::find(list->begin(), list->end(), source) == list->end()) {
+                if (auto *ref = obs_source_get_ref(source))
+                    list->push_back(ref);
+            }
+        } else if (obs_sceneitem_is_group(item)) {
+            gather_scene_atmosphere_unique(obs_sceneitem_group_get_scene(item), *list);
+        }
+        return true;
+    }, &out);
+}
+
+std::vector<obs_source_t *> collect_scene_atmosphere_sources(obs_scene_t *scene) {
+    std::vector<obs_source_t *> out;
+    if (!scene || !source_count.load(std::memory_order_relaxed))
+        return out;
+    gather_scene_atmosphere_unique(scene, out);
+    return out;
+}
+
+std::shared_ptr<ParticleEmitter> clone_live_atmosphere_emitter(obs_source_t *source, float subject_plane,
+                                                               const Compositor *owner) {
+    if (!is_atmosphere(source)) return nullptr;
+    auto *particles = static_cast<ParticleSource *>(obs_obj_get_data(source));
+    if (!particles) return nullptr;
+    auto *raw = obs_source_get_settings(source);
+    std::lock_guard<std::mutex> lock(particles->mutex);
+    auto live = emitter_for_move(*particles, source, owner);
+    if (!live) live = particles->primary;
+    if (!live) {
+        obs_data_release(raw);
+        return nullptr;
+    }
+    if (raw) {
+        sync_particle_mode_bank(raw);
+        const auto authored = read_particle_settings(raw);
+        if (!equal_particle_settings(authored, particles->authored))
+            particles->each_emitter([&](ParticleEmitter &e) { e.set_settings(authored, particles->showing); });
+        particles->authored = authored;
+        obs_data_release(raw);
+    }
+    auto cloned = std::make_shared<ParticleEmitter>();
+    cloned->adopt_emitter_state(*live);
+    if (subject_plane > 0.f)
+        cloned->set_subject_plane(subject_plane);
+    return cloned;
+}
+
+void tick_detached_atmosphere_emitter(obs_source_t *source, ParticleEmitter &emitter, double wall_dt) {
+    if (!is_atmosphere(source)) return;
+    auto *particles = static_cast<ParticleSource *>(obs_obj_get_data(source));
+    if (!particles) return;
+    const double sim_dt = std::clamp(wall_dt, 0.0, 0.1);
+    std::lock_guard<std::mutex> lock(particles->mutex);
+    if (!equal_particle_settings(particles->authored, emitter.settings))
+        emitter.set_settings(particles->authored, particles->showing);
+    const auto &s = emitter.settings;
+    const bool custom_image = uses_custom_artwork(s);
+    const auto atlas = custom_image && emitter.one_shot() ? particles->images.snapshot() : nullptr;
+    const bool waiting_for_art = custom_image && (!atlas || !atlas->valid());
+    emitter.tick(sim_dt, waiting_for_art);
+}
+
+void apply_detached_atmosphere_handoff(obs_source_t *source, const ParticleEmitter &detached,
+                                       const Compositor *owner) {
+    if (!is_atmosphere(source)) return;
+    auto *particles = static_cast<ParticleSource *>(obs_obj_get_data(source));
+    if (!particles) return;
+    std::lock_guard<std::mutex> lock(particles->mutex);
+    auto target = emitter_for_move(*particles, source, owner);
+    if (!target) target = particles->primary;
+    if (!target) return;
+    target->adopt_emitter_state(detached);
 }
 } // namespace glowbox

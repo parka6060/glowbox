@@ -37,6 +37,6 @@ $defines = "-dVersion=$version","-dSourceRoot=$source","-dPluginRoot=$plugin","-
 if ($LASTEXITCODE) { throw "WiX compile failed ($LASTEXITCODE)." }
 
 $msi = Join-Path $out "Glowbox-Compositor-v$version-preview-windows-x64.msi"
-& "$tools/light.exe" -nologo -wx -spdb -cultures:en-us -loc "$PSScriptRoot/GlowboxInstallerUi.en-us.wxl" -out $msi "$intermediate/GlowboxCompositor.wixobj" "$intermediate/GlowboxInstallerUi.wixobj"
+& "$tools/light.exe" -nologo -wx -spdb -ext WixUIExtension -cultures:en-us -loc "$PSScriptRoot/GlowboxInstallerUi.en-us.wxl" -out $msi "$intermediate/GlowboxCompositor.wixobj" "$intermediate/GlowboxInstallerUi.wixobj"
 if ($LASTEXITCODE) { throw "WiX link or validation failed ($LASTEXITCODE)." }
 Get-FileHash -LiteralPath $msi

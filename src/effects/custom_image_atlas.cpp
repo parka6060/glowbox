@@ -449,6 +449,9 @@ std::shared_ptr<CustomImageAtlasData> build_custom_image_atlas_with_symbols(
             (!include_symbol_materials || decode_to_linear_tile(c.utf8_path, symbol_tile, true))) {
             decoded_tiles.push_back(std::move(base_tile));
             if (include_symbol_materials) symbol_tiles.push_back(std::move(symbol_tile));
+        } else {
+            ++atlas->skipped_count;
+            if (atlas->first_skipped_path.empty()) atlas->first_skipped_path = c.utf8_path;
         }
     }
 

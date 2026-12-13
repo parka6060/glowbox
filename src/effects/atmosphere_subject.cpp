@@ -133,6 +133,7 @@ void destroy_subject_field(Atmosphere *a, bool clear_sources) {
     a->subject_motion = {};
     a->avoid_alpha_valid = false;
     a->avoid_alpha_box = {};
+    a->subject_map_failure_logged = false;
 }
 
 bool prepare_subject_field(Compositor *f, gs_texture_t *input, bool knock_needed,
@@ -179,6 +180,7 @@ bool prepare_subject_field(Compositor *f, gs_texture_t *input, bool knock_needed
 
     const auto render_and_stage = [&](int slot, uint64_t ts) -> bool {
         gs_blend_state_push();
+        gs_blend_op(GS_BLEND_OP_ADD);
         gs_blend_function(GS_BLEND_ONE, GS_BLEND_ZERO);
         bind_spotlight(f, f->effect, raw_scene);
         gs_effect_set_bool(p.spotlight_has_subject, true);
@@ -200,12 +202,19 @@ bool prepare_subject_field(Compositor *f, gs_texture_t *input, bool knock_needed
         uint8_t *mapped = nullptr;
         uint32_t linesize = 0;
         if (gs_stagesurface_map(a->subject_field_stage[0], &mapped, &linesize)) {
+            a->subject_map_failure_logged = false;
             unpack_subject_field_rgba(mapped, linesize, a, a->prev_subject_luma, a->prev_subject_alpha);
             gs_stagesurface_unmap(a->subject_field_stage[0]);
             a->subject_field_has_prev = true;
             a->subject_field_prev_has_luma = knock_needed;
             a->subject_field_prev_ns = now_ns;
             if (contacts_needed) publish_subject_alpha(f, plane, a->prev_subject_alpha);
+        } else if (!a->subject_map_failure_logged) {
+            auto *parent = f->source ? obs_filter_get_parent(f->source) : nullptr;
+            const char *scene_name = parent ? obs_source_get_name(parent) : nullptr;
+            blog(LOG_WARNING, "[Glowbox] Scene '%s': Atmosphere subject field map failed on initial frame",
+                 scene_name && *scene_name ? scene_name : "unknown");
+            a->subject_map_failure_logged = true;
         }
         a->subject_field_staged[0] = a->subject_field_staged[1] = false;
         a->subject_field_stage_has_luma[0] = a->subject_field_stage_has_luma[1] = false;
@@ -222,6 +231,7 @@ bool prepare_subject_field(Compositor *f, gs_texture_t *input, bool knock_needed
         uint8_t *mapped = nullptr;
         uint32_t linesize = 0;
         if (gs_stagesurface_map(a->subject_field_stage[read_idx], &mapped, &linesize)) {
+            a->subject_map_failure_logged = false;
             std::array<uint8_t, subject_field_width * subject_field_height> curr_luma{};
             std::array<uint8_t, subject_field_width * subject_field_height> curr_alpha{};
             unpack_subject_field_rgba(mapped, linesize, a, curr_luma, curr_alpha);
@@ -250,6 +260,12 @@ bool prepare_subject_field(Compositor *f, gs_texture_t *input, bool knock_needed
             }
             a->subject_field_has_prev = true;
             a->subject_field_has_frame = true;
+        } else if (!a->subject_map_failure_logged) {
+            auto *parent = f->source ? obs_filter_get_parent(f->source) : nullptr;
+            const char *scene_name = parent ? obs_source_get_name(parent) : nullptr;
+            blog(LOG_WARNING, "[Glowbox] Scene '%s': Atmosphere subject field map failed",
+                 scene_name && *scene_name ? scene_name : "unknown");
+            a->subject_map_failure_logged = true;
         }
         a->subject_field_staged[read_idx] = false;
         a->subject_field_stage_has_luma[read_idx] = false;

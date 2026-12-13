@@ -7,6 +7,8 @@
 #include "effects/leaf_canopy.hpp"
 #include "compositor/compositor.hpp"
 #include "compositor/shader_preparation.hpp"
+#include "effects/particle_emitter.hpp"
+#include <algorithm>
 #include <unordered_set>
 #include <util/platform.h>
 
@@ -14,7 +16,46 @@ namespace glowbox {
 namespace {
 using namespace move;
 constexpr const char *bridge_id = "glowbox_move_bridge";
+constexpr uint64_t handoff_ttl_ns = 500000000ULL;
 thread_local bool replaying = false;
+void prune_pending_handoffs(Compositor *comp, uint64_t now_ns) {
+    if (!comp)
+        return;
+    for (auto it = comp->pending_atmosphere_handoffs.begin(); it != comp->pending_atmosphere_handoffs.end();) {
+        if (!it->second.emitter || now_ns < it->second.created_ns || now_ns - it->second.created_ns > handoff_ttl_ns)
+            it = comp->pending_atmosphere_handoffs.erase(it);
+        else
+            ++it;
+    }
+}
+bool apply_pending_handoff(obs_source_t *src, Compositor *const owners[2], uint64_t now_ns) {
+    const char *uuid = src ? obs_source_get_uuid(src) : nullptr;
+    if (!uuid || !*uuid)
+        return false;
+    const PendingAtmosphereHandoff *best = nullptr;
+    for (int i = 0; i < 2; ++i) {
+        if (!owners[i])
+            continue;
+        const auto it = owners[i]->pending_atmosphere_handoffs.find(uuid);
+        if (it == owners[i]->pending_atmosphere_handoffs.end() || !it->second.emitter)
+            continue;
+        if (now_ns >= it->second.created_ns && now_ns - it->second.created_ns <= handoff_ttl_ns &&
+            (!best || it->second.created_ns > best->created_ns))
+            best = &it->second;
+    }
+    if (!best)
+        return false;
+    apply_detached_atmosphere_handoff(src, *best->emitter);
+    return true;
+}
+bool same_source_policy(const SourcePolicy &a, const SourcePolicy &b) {
+    return a.receive == b.receive && a.color_match == b.color_match && a.reactive == b.reactive &&
+           a.exposure == b.exposure && a.saturation == b.saturation && a.produce_effects == b.produce_effects &&
+           a.receive_effects == b.receive_effects && a.receive_spotlight == b.receive_spotlight &&
+           a.receive_rays == b.receive_rays && a.match_override == b.match_override &&
+           a.reactive_override == b.reactive_override && a.tint.x == b.tint.x && a.tint.y == b.tint.y &&
+           a.tint.z == b.tint.z && a.tint.w == b.tint.w;
+}
 void handoff_history(Bridge *b, obs_source_t *transition) {
     if (!b->ready || b->completed == b->pair_start)
         return;
@@ -34,12 +75,14 @@ void handoff_history(Bridge *b, obs_source_t *transition) {
     const bool single = b->identical || (b->animated && b->one_mode);
     auto *rendered = b->endpoints[single ? 0 : endpoint].treatment_filter;
     auto *owner = b->endpoints[endpoint].endpoint_compositor_ref;
-    if (rendered && owner) {
+    auto *to = owner ? static_cast<Compositor *>(obs_obj_get_data(owner)) : nullptr;
+    if (rendered && to) {
         auto *from = static_cast<Compositor *>(obs_obj_get_data(rendered));
-        auto *to = static_cast<Compositor *>(obs_obj_get_data(owner));
         if (copy_color_match_history(from, to) && copy_source_color(from, to))
             to->processed = false;
     }
+    const uint64_t now_ns = os_gettime_ns();
+    prune_pending_handoffs(to, now_ns);
     if (b->atmosphere_morph.active) {
         auto *target = endpoint == 1 ? b->atmosphere_morph.source_b : b->atmosphere_morph.source_a;
         const auto &motion = endpoint == 1
@@ -47,24 +90,78 @@ void handoff_history(Bridge *b, obs_source_t *transition) {
         const auto &target_area = endpoint == 1
             ? b->atmosphere_morph.end_settings.area : b->atmosphere_morph.start_settings.area;
         handoff_atmosphere_motion(target, motion, b->atmosphere_morph.time,
-                                  b->atmosphere_morph.motion_speed, &target_area);
+                                  b->atmosphere_morph.motion_speed, &target_area, to);
+        if (to && target) {
+            const char *uuid = obs_source_get_uuid(target);
+            if (uuid && *uuid) {
+                if (auto cloned = clone_live_atmosphere_emitter(target, spotlight_plane_scale(to), to)) {
+                    if (!(cloned->one_shot() && cloned->motion.is_burst_idle()))
+                        to->pending_atmosphere_handoffs[uuid] = {std::move(cloned), now_ns};
+                }
+            }
+        }
+    }
+    for (const auto &detached : b->detached_emitters) {
+        if (!detached.weak_source || !detached.emitter || !detached.in_endpoint[endpoint])
+            continue;
+        if (auto *src = obs_weak_source_get_source(detached.weak_source)) {
+            apply_detached_atmosphere_handoff(src, *detached.emitter, to);
+            if (to && !detached.source_uuid.empty() &&
+                !(detached.emitter->one_shot() && detached.emitter->motion.is_burst_idle()))
+                to->pending_atmosphere_handoffs[detached.source_uuid] = {detached.emitter, now_ns};
+            obs_source_release(src);
+        }
     }
 }
-void clear(Bridge *b) {
-    if (b->attempted && b->from && b->to)
-        blog(LOG_DEBUG, "[Glowbox] Move pair %s -> %s: %llu composited frames", obs_source_get_name(b->from),
-             obs_source_get_name(b->to), (unsigned long long)(b->completed - b->pair_start));
-    b->warned = false;
+static bool source_has_atmosphere(obs_source_t *source) {
+    if (!source)
+        return false;
+    const char *id = obs_source_get_unversioned_id(source);
+    if (id && !strcmp(id, "glowbox_atmosphere"))
+        return true;
+    auto *group = obs_group_from_source(source);
+    if (!group)
+        return false;
+    bool found = false;
+    obs_scene_enum_items(
+        group,
+        [](obs_scene_t *, obs_sceneitem_t *child, void *data) {
+            if (sceneitem_visible_or_hiding(child) &&
+                source_has_atmosphere(obs_sceneitem_get_source(child)))
+                *static_cast<bool *>(data) = true;
+            return !*static_cast<bool *>(data);
+        },
+        &found);
+    return found;
+}
+void clear(Bridge *b, bool keep_failed_pair = false) {
+    if (!keep_failed_pair && b->attempted && b->from && b->to) {
+        const char *from_name = obs_source_get_name(b->from);
+        const char *to_name = obs_source_get_name(b->to);
+        blog(LOG_DEBUG, "[Glowbox] Move pair %s -> %s: %llu composited frames",
+             from_name && *from_name ? from_name : "unknown",
+             to_name && *to_name ? to_name : "unknown",
+             (unsigned long long)(b->completed - b->pair_start));
+    }
+    if (!keep_failed_pair)
+        b->warned = false;
     b->animated = false;
     b->interpolate = false;
+    b->one_side_glowbox = false;
     b->animation = {};
+    for (auto &endpoint : b->endpoints) {
+        if (endpoint.treatment_filter) {
+            if (auto *f = static_cast<Compositor *>(obs_obj_get_data(endpoint.treatment_filter))) {
+                f->atmosphere_morph = nullptr;
+                f->detached_emitters = nullptr;
+                f->move_frame_seq = 0;
+                f->move_policy_overrides.clear();
+            }
+        }
+    }
     release_captures(b);
     b->primed = false;
     for (auto &endpoint : b->endpoints) {
-        if (endpoint.treatment_filter) {
-            if (auto *f = static_cast<Compositor *>(obs_obj_get_data(endpoint.treatment_filter)))
-                f->atmosphere_morph = nullptr;
-        }
         obs_source_release(endpoint.treatment_filter);
         if (endpoint.treatment_scene)
             obs_scene_release(endpoint.treatment_scene);
@@ -72,17 +169,26 @@ void clear(Bridge *b) {
         gs_texrender_destroy(endpoint.output_target);
         endpoint = {};
     }
+    for (auto &detached : b->detached_emitters)
+        obs_weak_source_release(detached.weak_source);
+    b->detached_emitters.clear();
+    b->detached_last_ns = 0;
+    b->frame_seq = 0;
     obs_source_release(b->atmosphere_morph.source_a);
     obs_source_release(b->atmosphere_morph.source_b);
     b->atmosphere_morph = {};
-    obs_source_release(b->from);
-    obs_source_release(b->to);
-    b->from = b->to = nullptr;
-    b->ready = b->attempted = false;
+    b->ready = false;
+    if (!keep_failed_pair) {
+        obs_source_release(b->from);
+        obs_source_release(b->to);
+        b->from = b->to = nullptr;
+        b->attempted = false;
+    }
 }
 struct Filters {
     obs_source_t *glow = nullptr;
     bool other = false;
+    std::vector<std::string> other_names;
 };
 void find_filter(obs_source_t *, obs_source_t *filter, void *data) {
     if (!obs_source_enabled(filter))
@@ -95,8 +201,11 @@ void find_filter(obs_source_t *, obs_source_t *filter, void *data) {
         return;
     if (!strcmp(id, "glowbox_compositor_filter") && !f->glow)
         f->glow = obs_source_get_ref(filter);
-    else
+    else {
         f->other = true;
+        const char *name = obs_source_get_name(filter);
+        f->other_names.emplace_back((name && *name) ? name : (id ? id : "filter"));
+    }
 }
 struct EndpointRoles {
     const std::vector<Item> *items;
@@ -191,7 +300,8 @@ void move_spatial_light(TransitionEndpoint &endpoint, float progress) {
 bool prepare(Bridge *b, obs_source_t *a, obs_source_t *z) {
     b->attempted = true;
     b->pair_start = b->completed;
-    auto *move_settings = obs_source_get_settings(obs_filter_get_parent(b->source));
+    obs_source_t *parent = obs_filter_get_parent(b->source);
+    auto *move_settings = obs_source_get_settings(parent);
     b->easing = (int)obs_data_get_int(move_settings, "easing_match");
     b->easing_curve = (int)obs_data_get_int(move_settings, "easing_function_match");
     bool direct_children = true;
@@ -203,8 +313,33 @@ bool prepare(Bridge *b, obs_source_t *a, obs_source_t *z) {
     b->from = obs_source_get_ref(a);
     b->to = obs_source_get_ref(z);
     auto *sa = obs_scene_from_source(a), *sz = obs_scene_from_source(z);
-    if (!sa || !sz)
+    if (!sa || !sz) {
+        blog(LOG_DEBUG, "[Glowbox] Move compatibility skipped: non-scene transition endpoint (%s -> %s)",
+             obs_source_get_name(a) ? obs_source_get_name(a) : "null",
+             obs_source_get_name(z) ? obs_source_get_name(z) : "null");
+        b->warned = true;
         return false;
+    }
+    uint32_t tw = 0, th = 0;
+    if (parent)
+        obs_transition_get_size(parent, &tw, &th);
+    const uint32_t pw = tw ? tw : (parent ? obs_source_get_base_width(parent) : 0);
+    const uint32_t ph = th ? th : (parent ? obs_source_get_base_height(parent) : 0);
+    const uint32_t aw = obs_source_get_width(a), ah = obs_source_get_height(a);
+    const uint32_t zw = obs_source_get_width(z), zh = obs_source_get_height(z);
+    obs_video_info ovi{};
+    const bool have_canvas = obs_get_video_info(&ovi);
+    const bool non_canvas =
+        (pw && ph && ((aw && ah && (aw != pw || ah != ph)) || (zw && zh && (zw != pw || zh != ph)))) ||
+        (have_canvas && pw && ph && (pw != ovi.base_width || ph != ovi.base_height));
+    if (non_canvas) {
+        blog(LOG_WARNING,
+             "[Glowbox] Move compatibility skipped for '%s' -> '%s': non-canvas transition size (%ux%u, %ux%u -> %ux%u)",
+             obs_source_get_name(a) ? obs_source_get_name(a) : "unknown",
+             obs_source_get_name(z) ? obs_source_get_name(z) : "unknown", aw, ah, zw, zh, pw, ph);
+        b->warned = true;
+        return false;
+    }
     Filters filters[2];
     obs_source_enum_filters(a, find_filter, &filters[0]);
     obs_source_enum_filters(z, find_filter, &filters[1]);
@@ -212,10 +347,36 @@ bool prepare(Bridge *b, obs_source_t *a, obs_source_t *z) {
         for (auto &f : filters)
             obs_source_release(f.glow);
     };
-    if ((!filters[0].glow && !filters[1].glow) || filters[0].other || filters[1].other) {
+    if (!filters[0].glow && !filters[1].glow) {
+        blog(LOG_DEBUG, "[Glowbox] Move compatibility skipped: neither '%s' nor '%s' uses Glowbox Compositor",
+             obs_source_get_name(a) ? obs_source_get_name(a) : "unknown",
+             obs_source_get_name(z) ? obs_source_get_name(z) : "unknown");
+        b->warned = true;
         release_filters();
         return false;
     }
+    if (filters[0].other || filters[1].other) {
+        auto join_names = [](const std::vector<std::string> &names) {
+            std::string out;
+            for (size_t i = 0; i < names.size(); ++i) {
+                if (i)
+                    out += ", ";
+                out += names[i];
+            }
+            return out.empty() ? std::string("none") : out;
+        };
+        blog(LOG_WARNING,
+             "[Glowbox] Move compatibility skipped for '%s' -> '%s': extra scene video filter(s) block replay (%s: [%s], %s: [%s])",
+             obs_source_get_name(a) ? obs_source_get_name(a) : "unknown",
+             obs_source_get_name(z) ? obs_source_get_name(z) : "unknown",
+             obs_source_get_name(a) ? obs_source_get_name(a) : "from", join_names(filters[0].other_names).c_str(),
+             obs_source_get_name(z) ? obs_source_get_name(z) : "to", join_names(filters[1].other_names).c_str());
+        b->warned = true;
+        release_filters();
+        return false;
+    }
+    const bool one_side = (filters[0].glow != nullptr) != (filters[1].glow != nullptr);
+    b->one_side_glowbox = one_side;
     obs_data_t *configs[2] = {filters[0].glow ? obs_source_get_settings(filters[0].glow) : nullptr,
                               filters[1].glow ? obs_source_get_settings(filters[1].glow) : nullptr};
     const auto camera_requested = [](obs_data_t *config) {
@@ -223,24 +384,46 @@ bool prepare(Bridge *b, obs_source_t *a, obs_source_t *z) {
                           scene_view_coordinate(obs_data_get_double(config, "camera_y")) != 0);
     };
     const bool camera_active = camera_requested(configs[0]) || camera_requested(configs[1]);
+    if (camera_active && one_side) {
+        blog(LOG_WARNING,
+             "[Glowbox] Camera parallax is unavailable for '%s' -> '%s': requires Glowbox Compositor on both scenes, "
+             "using ordinary Move rendering",
+             obs_source_get_name(a) ? obs_source_get_name(a) : "unknown",
+             obs_source_get_name(z) ? obs_source_get_name(z) : "unknown");
+        b->warned = true;
+        b->one_side_glowbox = false;
+        for (auto *config : configs)
+            obs_data_release(config);
+        release_filters();
+        return false;
+    }
     Layout layout;
     const bool valid_layout = collect_layout(layout, sa, sz, configs, camera_active);
     const auto &items = layout.items;
     b->replay_placements = camera_active && layout.camera_intermediate;
     b->has_group_inputs = layout.has_groups;
     if ((camera_active && !direct_children) || !valid_layout) {
+        const char *from_name = obs_source_get_name(a) ? obs_source_get_name(a) : "unknown";
+        const char *to_name = obs_source_get_name(z) ? obs_source_get_name(z) : "unknown";
         if (camera_active) {
-            if (layout.override_child_transition)
-                blog(LOG_INFO, "[Glowbox] Camera parallax is unavailable for Move source override child "
-                               "transitions; using ordinary Move rendering");
+            if (!direct_children && !layout.override_child_transition)
+                blog(LOG_WARNING,
+                     "[Glowbox] Camera parallax is unavailable for '%s' -> '%s': Move child transition enabled, "
+                     "using ordinary Move rendering",
+                     from_name, to_name);
             else
-                blog(LOG_INFO, "[Glowbox] Camera parallax is unavailable for this Move pair: unsupported "
-                               "filtering, nested scene, child transition, blending or conflicting source "
-                               "roles; using ordinary Move rendering");
+                blog(LOG_WARNING,
+                     "[Glowbox] Camera parallax is unavailable for '%s' -> '%s': %s, using ordinary Move rendering",
+                     from_name, to_name,
+                     layout.reject_reason.empty() ? "unsupported layout" : layout.reject_reason.c_str());
             b->warned = true;
-        } else
-            blog(LOG_WARNING, "[Glowbox] Move: unsupported blending or conflicting subject "
-                              "roles for repeated source");
+        } else {
+            blog(LOG_WARNING, "[Glowbox] Move compatibility skipped for '%s' -> '%s': %s, using ordinary Move rendering",
+                 from_name, to_name,
+                 layout.reject_reason.empty() ? "unsupported blending or conflicting Subject roles"
+                                              : layout.reject_reason.c_str());
+            b->warned = true;
+        }
         for (auto *config : configs)
             obs_data_release(config);
         release_filters();
@@ -253,35 +436,78 @@ bool prepare(Bridge *b, obs_source_t *a, obs_source_t *z) {
         if (config && !obs_data_has_user_value(config, "screen_mode") &&
             (obs_data_has_user_value(config, "diffusion") || obs_data_has_user_value(config, "glow")))
             b->animated = false;
+    //THIS IS A TEMPORARY WORK AROUND UNTILL A BETTER SYSTEM FOR 0.9.2
     for (const auto &entry : items) {
         bool roles[2]{};
         for (int n = 0; n < 2; ++n) {
             int policy = entry.item[n] ? n : 1 - n;
             roles[n] = entry.subject[policy];
         }
-        b->identical = b->identical && roles[0] == roles[1];
-        b->animated = b->animated && roles[0] == roles[1];
+        const bool same_frame_plan =
+            !entry.item[0] || !entry.item[1] ||
+            (entry.post_protected[0] == entry.post_protected[1] &&
+             entry.passive_blend[0] == entry.passive_blend[1] &&
+             obs_sceneitem_get_blending_mode(entry.item[0]) == obs_sceneitem_get_blending_mode(entry.item[1]) &&
+             obs_sceneitem_get_blending_method(entry.item[0]) == obs_sceneitem_get_blending_method(entry.item[1]));
+        b->identical = b->identical && roles[0] == roles[1] && same_frame_plan;
+        b->animated = b->animated && roles[0] == roles[1] && same_frame_plan;
+    }
+    const auto &group_partner = layout.group_partner;
+    std::unordered_map<const Item *, int> item_index;
+    item_index.reserve(items.size());
+    for (size_t i = 0; i < items.size(); ++i)
+        item_index[&items[i]] = (int)i;
+    for (size_t i = 0; i < items.size(); ++i) {
+        const int j = group_partner[i];
+        if (j < 0 || (int)i > j)
+            continue;
+        const auto policy_a = source_policy(items[i].source);
+        const auto policy_b = source_policy(items[j].source);
+        const int side_a = items[i].item[0] ? 0 : 1;
+        const auto &entry_a = side_a == 0 ? items[i] : items[j];
+        const auto &entry_b = side_a == 0 ? items[j] : items[i];
+        auto *item_a = entry_a.item[0];
+        auto *item_b = entry_b.item[1];
+        const bool same_partner_plan =
+            entry_a.post_protected[0] == entry_b.post_protected[1] &&
+            entry_a.passive_blend[0] == entry_b.passive_blend[1] &&
+            (!item_a || !item_b ||
+             (obs_sceneitem_get_blending_mode(item_a) == obs_sceneitem_get_blending_mode(item_b) &&
+              obs_sceneitem_get_blending_method(item_a) == obs_sceneitem_get_blending_method(item_b)));
+        if (entry_a.subject[0] != entry_b.subject[1] || !same_source_policy(policy_a, policy_b) || !same_partner_plan ||
+            source_has_atmosphere(items[i].source) || source_has_atmosphere(items[j].source))
+            b->identical = b->animated = false;
     }
     bool ok = true;
+    const char *from_name = obs_source_get_name(a);
+    const char *to_name = obs_source_get_name(z);
+    const char *safe_from = from_name && *from_name ? from_name : "unknown";
+    const char *safe_to = to_name && *to_name ? to_name : "unknown";
     bool has_light[2]{};
     for (int n = 0; n < 2 && ok; ++n) {
         auto &endpoint = b->endpoints[n];
         endpoint.output_target = gs_texrender_create(GS_RGBA, GS_ZS_NONE);
         if (!endpoint.output_target) {
+            blog(LOG_WARNING, "[Glowbox] Move compatibility skipped for '%s' -> '%s': output_target[%d] allocation failed",
+                 safe_from, safe_to, n);
+            b->warned = true;
             ok = false;
             break;
         }
         if (!configs[n])
             continue;
-        endpoint.treatment_scene = obs_scene_create_private("Glowbox transition treatment");
+        const std::string treatment_name =
+            std::string("Glowbox transition treatment (") + (n ? safe_to : safe_from) + ")";
+        endpoint.treatment_scene = obs_scene_create_private(treatment_name.c_str());
         auto *config = obs_data_create();
         obs_data_apply(config, configs[n]);
+        std::unordered_map<obs_source_t *, SourcePolicy> endpoint_overrides;
         for (const auto *ordered : layout.order[n]) {
             const auto &entry = *ordered;
             auto *original = entry.item[n] ? entry.item[n] : entry.item[1 - n];
             auto *copy = obs_scene_add(endpoint.treatment_scene, entry.source);
-            obs_sceneitem_set_visible(copy, (entry.item[0] && obs_sceneitem_visible(entry.item[0])) ||
-                                                (entry.item[1] && obs_sceneitem_visible(entry.item[1])));
+            obs_sceneitem_set_visible(copy, (entry.item[0] && sceneitem_visible_or_hiding(entry.item[0])) ||
+                                                (entry.item[1] && sceneitem_visible_or_hiding(entry.item[1])));
             obs_transform_info transform{};
             obs_sceneitem_get_info2(original, &transform);
             obs_sceneitem_set_info2(copy, &transform);
@@ -289,10 +515,21 @@ bool prepare(Bridge *b, obs_source_t *a, obs_source_t *z) {
             obs_sceneitem_get_crop(original, &crop);
             obs_sceneitem_set_crop(copy, &crop);
             obs_sceneitem_set_scale_filter(copy, obs_sceneitem_get_scale_filter(original));
-            obs_sceneitem_set_blending_mode(copy, obs_sceneitem_get_blending_mode(original));
-            obs_sceneitem_set_blending_method(copy, obs_sceneitem_get_blending_method(original));
-            const int policy = entry.item[n] ? n : 1 - n;
-            bool subject = entry.subject[policy];
+            const int partner = group_partner[item_index.at(ordered)];
+            const Item *native_partner = (partner >= 0 && !entry.item[n]) ? &items[size_t(partner)] : nullptr;
+            auto *style_item = native_partner ? native_partner->item[n] : original;
+            obs_sceneitem_set_blending_mode(copy, obs_sceneitem_get_blending_mode(style_item));
+            obs_sceneitem_set_blending_method(copy, obs_sceneitem_get_blending_method(style_item));
+            bool subject = false;
+            if (partner >= 0) {
+                const Item &native_entry = entry.item[n] ? entry : items[partner];
+                subject = native_entry.subject[n];
+                if (!entry.item[n])
+                    endpoint_overrides[entry.source] = source_policy(native_entry.source);
+            } else {
+                const int policy = entry.item[n] ? n : 1 - n;
+                subject = entry.subject[policy];
+            }
             obs_data_set_bool(config, subject_setting_key(copy).c_str(), subject);
         }
         endpoint.endpoint_compositor_ref = obs_source_get_ref(filters[n].glow);
@@ -302,11 +539,16 @@ bool prepare(Bridge *b, obs_source_t *a, obs_source_t *z) {
         endpoint.treatment_filter = create_transition_treatment(config, owner);
         obs_data_release(config);
         if (!endpoint.treatment_filter) {
+            blog(LOG_WARNING,
+                 "[Glowbox] Move compatibility skipped for '%s' -> '%s': could not create endpoint %d treatment filter",
+                 safe_from, safe_to, n);
+            b->warned = true;
             ok = false;
             break;
         }
         obs_source_filter_add(obs_scene_get_source(endpoint.treatment_scene), endpoint.treatment_filter);
         auto *state = static_cast<Compositor *>(obs_obj_get_data(endpoint.treatment_filter));
+        state->move_policy_overrides = std::move(endpoint_overrides);
         has_light[n] = resolve_scene_light(state, n ? sz : sa);
         if (has_light[n]) {
             b->identical = false;
@@ -314,7 +556,8 @@ bool prepare(Bridge *b, obs_source_t *a, obs_source_t *z) {
     }
     // When only one scene has a light, fade its strength to zero in the other scene.
     if (ok && has_light[0] != has_light[1]) {
-        const int absent = has_light[0] ? 1 : 0;
+        const int present = has_light[0] ? 0 : 1;
+        const int absent = 1 - present;
         if (b->endpoints[absent].treatment_filter) {
             auto *state = static_cast<Compositor *>(obs_obj_get_data(b->endpoints[absent].treatment_filter));
             resolve_scene_light(state, absent ? sa : sz);
@@ -323,59 +566,147 @@ bool prepare(Bridge *b, obs_source_t *a, obs_source_t *z) {
             state->lighting.lightwash_intensity = 0;
         }
     }
-    // Pair topmost or custom-linked Atmosphere sources so 3D particle state and settings morph cleanly.
-    if (ok && b->endpoints[0].treatment_filter && b->endpoints[1].treatment_filter) {
-        auto match = find_matched_atmosphere_pair(sa, sz);
-        ParticleSettings start_settings, end_settings;
+    // Pair topmost or custom-linked Atmosphere sources, then keep remaining emitters alive across Move.
+    if (ok && (b->endpoints[0].treatment_filter || b->endpoints[1].treatment_filter)) {
+        Compositor *owners[2] = {
+            filters[0].glow ? static_cast<Compositor *>(obs_obj_get_data(filters[0].glow)) : nullptr,
+            filters[1].glow ? static_cast<Compositor *>(obs_obj_get_data(filters[1].glow)) : nullptr,
+        };
+        const uint64_t now_ns = os_gettime_ns();
+        prune_pending_handoffs(owners[0], now_ns);
+        prune_pending_handoffs(owners[1], now_ns);
         const auto treatment_plane = [&](int idx) -> float {
             auto *tf = b->endpoints[idx].treatment_filter;
             if (!tf) return -1.f;
             auto *comp = static_cast<Compositor *>(obs_obj_get_data(tf));
             return comp ? spotlight_plane_scale(comp) : -1.f;
         };
-        bool morph = match.a && match.b &&
-                     snapshot_atmosphere_source(match.a, start_settings, b->atmosphere_morph.motion,
-                                                b->atmosphere_morph.time,
-                                                b->atmosphere_morph.motion_speed, treatment_plane(0)) &&
-                     snapshot_atmosphere_settings(match.b, end_settings, treatment_plane(1));
-        if (morph) {
-            start_settings.area = start_settings.area_mode == int(ParticleAreaMode::SpawnArea)
-                ? match.area_a : ParticleAreaRegion{};
-            end_settings.area = end_settings.area_mode == int(ParticleAreaMode::SpawnArea)
-                ? match.area_b : ParticleAreaRegion{};
-            const auto winding = [](const ParticleAreaRegion &area) {
-                return area.axis_u.x * area.axis_v.y - area.axis_u.y * area.axis_v.x;
-            };
-            // Let Move fade each live emitter through bursts and flips. A shared simulation
-            // would restart finished bursts or respawn particles inside the collapsed box.
-            morph = start_settings.playback_mode == int(PlaybackMode::Continuous) &&
-                    end_settings.playback_mode == int(PlaybackMode::Continuous) &&
-                    !(start_settings.area.active && end_settings.area.active &&
-                      winding(start_settings.area) * winding(end_settings.area) < 0.f);
+        if (b->endpoints[0].treatment_filter && b->endpoints[1].treatment_filter) {
+            auto match = find_matched_atmosphere_pair(sa, sz);
+            ParticleSettings start_settings, end_settings;
+            if (match.a)
+                apply_pending_handoff(match.a, owners, now_ns);
+            bool morph = match.a && match.b &&
+                         snapshot_atmosphere_source(match.a, start_settings, b->atmosphere_morph.motion,
+                                                    b->atmosphere_morph.time,
+                                                    b->atmosphere_morph.motion_speed, treatment_plane(0), owners[0]) &&
+                         snapshot_atmosphere_settings(match.b, end_settings, treatment_plane(1));
+            if (morph) {
+                start_settings.area = start_settings.area_mode == int(ParticleAreaMode::SpawnArea)
+                    ? match.area_a : ParticleAreaRegion{};
+                end_settings.area = end_settings.area_mode == int(ParticleAreaMode::SpawnArea)
+                    ? match.area_b : ParticleAreaRegion{};
+                const auto winding = [](const ParticleAreaRegion &area) {
+                    return area.axis_u.x * area.axis_v.y - area.axis_u.y * area.axis_v.x;
+                };
+                // Let Move fade each live emitter through bursts and flips. A shared simulation
+                // would restart finished bursts or respawn particles inside the collapsed box.
+                const bool one_shot = start_settings.playback_mode != int(PlaybackMode::Continuous) ||
+                                      end_settings.playback_mode != int(PlaybackMode::Continuous);
+                const bool flipped_box = start_settings.area.active && end_settings.area.active &&
+                                         winding(start_settings.area) * winding(end_settings.area) < 0.f;
+                morph = !one_shot && !flipped_box;
+                if (!morph) {
+                    blog(LOG_DEBUG, "[Glowbox] Move Atmosphere morph skipped for '%s' -> '%s': %s",
+                         safe_from, safe_to, one_shot ? "Burst When Shown emitter fades directly" : "flipped spawn box orientation");
+                }
+            } else if (match.a || match.b) {
+                blog(LOG_DEBUG, "[Glowbox] Move Atmosphere morph skipped for '%s' -> '%s': emitter snapshot unavailable",
+                     safe_from, safe_to);
+            }
+            if (morph && (match.a != match.b || !equal_particle_settings(start_settings, end_settings))) {
+                b->atmosphere_morph.active = true;
+                b->atmosphere_morph.source_a = match.a;
+                b->atmosphere_morph.source_b = match.b;
+                b->atmosphere_morph.start_settings = start_settings;
+                b->atmosphere_morph.end_settings = end_settings;
+                auto target = end_settings;
+                target.seed = start_settings.seed;
+                b->atmosphere_morph.target_motion.begin_morph_target(b->atmosphere_morph.motion, target);
+                b->atmosphere_morph.last_ns = 0;
+                b->atmosphere_morph.overrides[0].target_source = match.a;
+                b->atmosphere_morph.overrides[1].target_source = match.b;
+                b->atmosphere_morph.overrides[0].paired_source = match.b;
+                b->atmosphere_morph.overrides[1].paired_source = match.a;
+                static_cast<Compositor *>(obs_obj_get_data(b->endpoints[0].treatment_filter))
+                    ->atmosphere_morph = &b->atmosphere_morph.overrides[0];
+                static_cast<Compositor *>(obs_obj_get_data(b->endpoints[1].treatment_filter))
+                    ->atmosphere_morph = &b->atmosphere_morph.overrides[1];
+                b->identical = false;
+            } else {
+                b->atmosphere_morph.motion = {};
+                obs_source_release(match.a);
+                obs_source_release(match.b);
+            }
         }
-        if (morph && (match.a != match.b || !equal_particle_settings(start_settings, end_settings))) {
-            b->atmosphere_morph.active = true;
-            b->atmosphere_morph.source_a = match.a;
-            b->atmosphere_morph.source_b = match.b;
-            b->atmosphere_morph.start_settings = start_settings;
-            b->atmosphere_morph.end_settings = end_settings;
-            auto target = end_settings;
-            target.seed = start_settings.seed;
-            b->atmosphere_morph.target_motion.begin_morph_target(b->atmosphere_morph.motion, target);
-            b->atmosphere_morph.last_ns = 0;
-            b->atmosphere_morph.overrides[0].target_source = match.a;
-            b->atmosphere_morph.overrides[1].target_source = match.b;
-            b->atmosphere_morph.overrides[0].paired_source = match.b;
-            b->atmosphere_morph.overrides[1].paired_source = match.a;
-            static_cast<Compositor *>(obs_obj_get_data(b->endpoints[0].treatment_filter))
-                ->atmosphere_morph = &b->atmosphere_morph.overrides[0];
-            static_cast<Compositor *>(obs_obj_get_data(b->endpoints[1].treatment_filter))
-                ->atmosphere_morph = &b->atmosphere_morph.overrides[1];
-            b->identical = false;
-        } else {
-            b->atmosphere_morph.motion = {};
-            obs_source_release(match.a);
-            obs_source_release(match.b);
+        auto atmo_a = collect_scene_atmosphere_sources(sa);
+        auto atmo_b = collect_scene_atmosphere_sources(sz);
+        struct AtmosphereCandidateSource {
+            obs_source_t *source = nullptr;
+            bool in_endpoint[2] = {false, false};
+        };
+        std::vector<AtmosphereCandidateSource> candidates;
+        for (auto *src : atmo_a) {
+            auto it = std::find_if(candidates.begin(), candidates.end(),
+                                   [&](const auto &p) { return p.source == src; });
+            if (it == candidates.end()) {
+                candidates.push_back({src, {true, false}});
+            } else {
+                it->in_endpoint[0] = true;
+                obs_source_release(src);
+            }
+        }
+        for (auto *src : atmo_b) {
+            auto it = std::find_if(candidates.begin(), candidates.end(),
+                                   [&](const auto &p) { return p.source == src; });
+            if (it == candidates.end()) {
+                candidates.push_back({src, {false, true}});
+            } else {
+                it->in_endpoint[1] = true;
+                obs_source_release(src);
+            }
+        }
+        std::vector<std::string> consumed_uuids;
+        for (const auto &cand : candidates) {
+            obs_source_t *src = cand.source;
+            const bool is_morphed = b->atmosphere_morph.active &&
+                                    (src == b->atmosphere_morph.source_a || src == b->atmosphere_morph.source_b);
+            if (!is_morphed) {
+                apply_pending_handoff(src, owners, now_ns);
+                const int pref = cand.in_endpoint[0] ? 0 : 1;
+                float plane = treatment_plane(pref);
+                const Compositor *owner = owners[pref];
+                if (plane < 0.f) {
+                    plane = treatment_plane(1 - pref);
+                    owner = owners[1 - pref];
+                }
+                if (auto cloned = clone_live_atmosphere_emitter(src, plane, owner)) {
+                    DetachedAtmosphereEmitter detached;
+                    detached.weak_source = obs_source_get_weak_source(src);
+                    const char *uuid = obs_source_get_uuid(src);
+                    detached.source_uuid = uuid ? uuid : "";
+                    detached.emitter = std::move(cloned);
+                    detached.in_endpoint[0] = cand.in_endpoint[0];
+                    detached.in_endpoint[1] = cand.in_endpoint[1];
+                    b->detached_emitters.push_back(std::move(detached));
+                    if (uuid && *uuid)
+                        consumed_uuids.emplace_back(uuid);
+                }
+            }
+            obs_source_release(src);
+        }
+        if (b->atmosphere_morph.active) {
+            for (obs_source_t *morphed_src : {b->atmosphere_morph.source_a, b->atmosphere_morph.source_b}) {
+                const char *uuid = morphed_src ? obs_source_get_uuid(morphed_src) : nullptr;
+                if (uuid && *uuid)
+                    consumed_uuids.emplace_back(uuid);
+            }
+        }
+        for (const auto &uuid : consumed_uuids) {
+            if (owners[0])
+                owners[0]->pending_atmosphere_handoffs.erase(uuid);
+            if (owners[1])
+                owners[1]->pending_atmosphere_handoffs.erase(uuid);
         }
     }
     // Different light or effect modes need separate renders, with both lights following the same path.
@@ -424,12 +755,28 @@ bool prepare(Bridge *b, obs_source_t *a, obs_source_t *z) {
             }
     for (auto *config : configs)
         obs_data_release(config);
+    const char *compositors_summary = (filters[0].glow && filters[1].glow) ? "both" : (filters[0].glow ? "from" : "to");
     release_filters();
-    if (!ok)
+    if (!ok) {
+        clear(b, true);
         return false;
+    }
     for (const auto &entry : items)
-        if (!attach_capture(b, entry.source))
+        if (!attach_capture(b, entry.source)) {
+            const char *src_name = entry.source ? obs_source_get_name(entry.source) : nullptr;
+            blog(LOG_WARNING,
+                 "[Glowbox] Move compatibility skipped for '%s' -> '%s': attach_capture failed for '%s'",
+                 safe_from, safe_to, src_name && *src_name ? src_name : "unknown");
+            b->warned = true;
+            clear(b, true);
             return false;
+        }
+    const bool single_mode = b->identical || (b->animated && b->one_mode);
+    blog(LOG_INFO, "[Glowbox] Move active: '%s' -> '%s' (mode=%s, compositors=%s, lights=%d/%d, groups=%zu, morph=%d)",
+         obs_source_get_name(a) ? obs_source_get_name(a) : "unknown",
+         obs_source_get_name(z) ? obs_source_get_name(z) : "unknown",
+         single_mode ? "single" : "dual", compositors_summary,
+         int(has_light[0]), int(has_light[1]), b->group_moves.size(), int(b->atmosphere_morph.active));
     return true;
 }
 void bridge_render(void *data, gs_effect_t *) {
@@ -485,8 +832,19 @@ void bridge_render(void *data, gs_effect_t *) {
         }
         if (!effects_ready) {
             if (attachment_failed) {
+                b->from = obs_source_get_ref(a);
+                b->to = obs_source_get_ref(z);
                 b->attempted = true;
                 b->ready = false;
+                if (!b->warned) {
+                    const char *from_name = obs_source_get_name(a);
+                    const char *to_name = obs_source_get_name(z);
+                    blog(LOG_WARNING,
+                         "[Glowbox] Move compatibility skipped for '%s' -> '%s': Glowbox shader preparation failed",
+                         from_name && *from_name ? from_name : "unknown",
+                         to_name && *to_name ? to_name : "unknown");
+                    b->warned = true;
+                }
             } else {
                 obs_transition_video_render_direct(parent, OBS_TRANSITION_SOURCE_A);
                 draw_shader_preparation(obs_source_get_base_width(parent), obs_source_get_base_height(parent),
@@ -503,8 +861,12 @@ void bridge_render(void *data, gs_effect_t *) {
     obs_source_release(z);
     if (!b->ready) {
         if (!b->warned) {
-            blog(LOG_INFO, "[Glowbox] Move compatibility: no supported pair of scene compositors; using "
-                           "ordinary Move rendering");
+            const char *from_name = b->from ? obs_source_get_name(b->from) : nullptr;
+            const char *to_name = b->to ? obs_source_get_name(b->to) : nullptr;
+            blog(LOG_WARNING,
+                 "[Glowbox] Move compatibility skipped for '%s' -> '%s': transition preparation failed, using ordinary Move rendering",
+                 from_name && *from_name ? from_name : "unknown",
+                 to_name && *to_name ? to_name : "unknown");
             b->warned = true;
         }
         obs_source_skip_video_filter(b->source);
@@ -514,10 +876,35 @@ void bridge_render(void *data, gs_effect_t *) {
     const bool srgb = gs_framebuffer_srgb_enabled();
     gs_enable_framebuffer_srgb(false);
     gs_blend_state_push();
+    gs_blend_op(GS_BLEND_OP_ADD);
     gs_blend_function(GS_BLEND_ONE, GS_BLEND_ZERO);
     replaying = true;
     const bool initialized = prime_captures(b, parent, w, h);
     const float progress = move_eased(t, b->easing, b->easing_curve);
+    ++b->frame_seq;
+    if (!b->detached_emitters.empty()) {
+        const uint64_t now_ns = os_gettime_ns();
+        const double wall_dt = b->detached_last_ns
+            ? std::clamp(double(now_ns - b->detached_last_ns) * 1e-9, 0.0, 0.05)
+            : 0.0;
+        b->detached_last_ns = now_ns;
+        for (auto &detached : b->detached_emitters) {
+            if (!detached.weak_source || !detached.emitter)
+                continue;
+            if (auto *src = obs_weak_source_get_source(detached.weak_source)) {
+                tick_detached_atmosphere_emitter(src, *detached.emitter, wall_dt);
+                obs_source_release(src);
+            }
+        }
+    }
+    for (auto &endpoint : b->endpoints) {
+        if (!endpoint.treatment_filter)
+            continue;
+        if (auto *comp = static_cast<Compositor *>(obs_obj_get_data(endpoint.treatment_filter))) {
+            comp->detached_emitters = b->detached_emitters.empty() ? nullptr : &b->detached_emitters;
+            comp->move_frame_seq = b->frame_seq;
+        }
+    }
     if (b->atmosphere_morph.active) {
         const uint64_t now_ns = os_gettime_ns();
         const double wall_dt = b->atmosphere_morph.last_ns
@@ -590,10 +977,18 @@ void bridge_render(void *data, gs_effect_t *) {
     gs_enable_framebuffer_srgb(srgb);
     if (!ok) {
         if (!b->warned) {
+            const char *from_name = b->from ? obs_source_get_name(b->from) : nullptr;
+            const char *to_name = b->to ? obs_source_get_name(b->to) : nullptr;
+            const char *reason = !w || !h ? "zero transition dimensions"
+                                 : !initialized ? "transition capture initialization failed"
+                                 : "endpoint composition or replay could not preserve the scene masks";
             blog(LOG_WARNING,
-                 "[Glowbox] Move replay could not preserve the scene masks; using ordinary Move rendering");
+                 "[Glowbox] Move replay fallback for '%s' -> '%s': %s, falling back to ordinary Move rendering",
+                 from_name && *from_name ? from_name : "unknown",
+                 to_name && *to_name ? to_name : "unknown", reason);
             b->warned = true;
         }
+        clear(b, true);
         obs_source_skip_video_filter(b->source);
     }
 }

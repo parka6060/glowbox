@@ -1,5 +1,6 @@
 #include "move_capture.hpp"
 #include "move_bridge.hpp"
+#include "scene/capture_bounds.hpp"
 #include "sources/source_reference.hpp"
 
 namespace glowbox::move {
@@ -10,6 +11,8 @@ thread_local uint8_t *capture_seen = nullptr;
 thread_local unsigned capture_depth = 0;
 thread_local bool capture_failed = false;
 thread_local bool capture_mask = false;
+thread_local float capture_fade_opacity = 1.f;
+thread_local bool capture_one_side_glowbox = false;
 // Count each draw to tell repeated placements of the same source apart.
 struct CaptureOccurrence {
     obs_source_t *source;
@@ -75,7 +78,7 @@ struct MovePreparationScope {
 
 struct Tag {
     obs_source_t *source;
-    bool owned = false, nested_move = false;
+    bool owned = false, nested_move = false, fade_failure_logged = false;
     gs_effect_t *fade_effect = nullptr; // borrowed from the bridge
     signal_handler_t *transition_signals =
         nullptr; // borrowed from the parent, disconnect before releasing it
@@ -138,7 +141,7 @@ uint32_t tag_height(void *data) {
     return tag_dimension(data, false);
 }
 // Before the first tick, Fade can have a zero transform matrix. Use its size and alignment.
-void render_stationary_child(obs_source_t *transition, obs_source_t *child) {
+void render_transition_child(obs_source_t *transition, obs_source_t *child) {
     const float cw = (float)obs_source_get_width(child), ch = (float)obs_source_get_height(child);
     uint32_t width = 0, height = 0;
     obs_transition_get_size(transition, &width, &height);
@@ -168,7 +171,7 @@ bool capture_stationary_transition(obs_source_t *parent) {
     auto *active = obs_transition_get_active_source(parent);
     const bool stationary = only && !other && active == only;
     if (stationary)
-        render_stationary_child(parent, only);
+        render_transition_child(parent, only);
     obs_source_release(only);
     obs_source_release(other);
     obs_source_release(active);
@@ -210,14 +213,36 @@ bool capture_fade(Tag *tag, obs_source_t *parent) {
             if (capture_layers[i].original == hidden && capture_seen)
                 capture_seen[i] = 1;
         obs_source_release(hidden);
-        obs_transition_video_render_direct(parent,
-                                           progress >= 1 ? OBS_TRANSITION_SOURCE_B : OBS_TRANSITION_SOURCE_A);
+        auto *shown = obs_transition_get_source(parent, progress >= 1 ? OBS_TRANSITION_SOURCE_B
+                                                                      : OBS_TRANSITION_SOURCE_A);
+        if (shown) {
+            render_transition_child(parent, shown);
+            obs_source_release(shown);
+        } else {
+            obs_transition_video_render_direct(parent,
+                                               progress >= 1 ? OBS_TRANSITION_SOURCE_B : OBS_TRANSITION_SOURCE_A);
+        }
         return true;
     }
     if (!w || !h)
         return true;
+    const auto bounded = clamp_capture_extent(w, h);
     auto *a = obs_transition_get_source(parent, OBS_TRANSITION_SOURCE_A);
     auto *b = obs_transition_get_source(parent, OBS_TRANSITION_SOURCE_B);
+    bool preserve_caller_blend = false;
+    if (!capture_mask && capture_layers) {
+        for (size_t i = 0; i < capture_count; ++i) {
+            if (capture_layers[i].wrapper == capture_layers[i].original)
+                continue;
+            if (capture_layers[i].original == a || capture_layers[i].original == b) {
+                const auto *view = static_cast<const LayerView *>(obs_obj_get_data(capture_layers[i].wrapper));
+                if (view && view->blend_mode != OBS_BLEND_NORMAL) {
+                    preserve_caller_blend = true;
+                    break;
+                }
+            }
+        }
+    }
     const bool linear = gs_set_linear_srgb(true), srgb = gs_framebuffer_srgb_enabled();
     const float t = obs_transition_get_time(parent);
     bool ok = true;
@@ -229,18 +254,42 @@ bool capture_fade(Tag *tag, obs_source_t *parent) {
         if (!target)
             target = gs_texrender_create(GS_RGBA, GS_ZS_NONE);
         if (!target) {
+            if (!tag->fade_failure_logged) {
+                const char *a_name = a ? obs_source_get_name(a) : nullptr;
+                const char *b_name = b ? obs_source_get_name(b) : nullptr;
+                blog(LOG_WARNING,
+                     "[Glowbox] Move fade target allocation failed for '%s' / '%s' (%u x %u)",
+                     a_name && *a_name ? a_name : "none",
+                     b_name && *b_name ? b_name : "none", bounded.width, bounded.height);
+                tag->fade_failure_logged = true;
+            }
             ok = false;
             break;
         }
         gs_texrender_reset(target);
-        if (!gs_texrender_begin(target, w, h)) {
+        if (!gs_texrender_begin(target, bounded.width, bounded.height)) {
+            if (!tag->fade_failure_logged) {
+                const char *a_name = a ? obs_source_get_name(a) : nullptr;
+                const char *b_name = b ? obs_source_get_name(b) : nullptr;
+                blog(LOG_WARNING,
+                     "[Glowbox] Move fade texrender begin failed for '%s' / '%s' (%u x %u)",
+                     a_name && *a_name ? a_name : "none",
+                     b_name && *b_name ? b_name : "none", bounded.width, bounded.height);
+                tag->fade_failure_logged = true;
+            }
             ok = false;
             break;
         }
         vec4 zero{};
         gs_clear(GS_CLEAR_COLOR, &zero, 0, 0);
         gs_ortho(0, (float)w, 0, (float)h, -100, 100);
+        gs_blend_state_push();
+        gs_reset_blend_state();
+        const float prev_fade_opacity = capture_fade_opacity;
+        capture_fade_opacity = prev_fade_opacity * std::clamp(n ? t : (1.f - t), 0.f, 1.f);
         obs_transition_video_render_direct(parent, n ? OBS_TRANSITION_SOURCE_B : OBS_TRANSITION_SOURCE_A);
+        capture_fade_opacity = prev_fade_opacity;
+        gs_blend_state_pop();
         gs_texrender_end(target);
         inputs[n] = gs_texrender_get_texture(target);
     }
@@ -264,11 +313,15 @@ bool capture_fade(Tag *tag, obs_source_t *parent) {
             gs_effect_set_texture(bp, inputs[1]);
         }
         gs_effect_set_float(gs_effect_get_param_by_name(effect, "fade_val"), mix);
-        gs_blend_state_push();
-        gs_blend_function(GS_BLEND_ONE, GS_BLEND_INVSRCALPHA);
+        if (!preserve_caller_blend) {
+            gs_blend_state_push();
+            gs_blend_op(GS_BLEND_OP_ADD);
+            gs_blend_function(GS_BLEND_ONE, GS_BLEND_INVSRCALPHA);
+        }
         while (gs_effect_loop(effect, technique))
             gs_draw_sprite(nullptr, 0, w, h);
-        gs_blend_state_pop();
+        if (!preserve_caller_blend)
+            gs_blend_state_pop();
     }
     gs_enable_framebuffer_srgb(srgb);
     gs_set_linear_srgb(linear);
@@ -355,9 +408,10 @@ void tag_render(void *data, gs_effect_t *) {
                         auto *input = view->capture_input, *hook = view->capture_filter;
                         const bool viewport = view->viewport_capture;
                         const float offset_x = view->offset_x, offset_y = view->offset_y;
+                        const float prev_opacity = view->capture_opacity;
                         // Move already applies the group transform, skip the mirror scene's group offset.
-                        if (placement_replay_state)
-                            view->offset_x = view->offset_y = 0;
+                        view->offset_x = view->offset_y = 0;
+                        view->capture_opacity = capture_one_side_glowbox ? 1.f : capture_fade_opacity;
                         view->capture_input = parent;
                         view->capture_filter = tag->source;
                         if (tag->nested_move && placement_replay_state && placement_replay_state->group_moves)
@@ -371,6 +425,7 @@ void tag_render(void *data, gs_effect_t *) {
                         view->viewport_capture = viewport;
                         view->offset_x = offset_x;
                         view->offset_y = offset_y;
+                        view->capture_opacity = prev_opacity;
                     }
                     --capture_depth;
                 }
@@ -408,8 +463,12 @@ bool replay_capture(void *data, const SceneCaptureLayer *layers, size_t count) {
     capture_layers = layers;
     capture_count = count;
     capture_seen = seen.data();
-    capture_mask = replay_uses_coverage(layers, count);
+    const bool was_mask = replay_uses_coverage(layers, count);
+    capture_mask = was_mask;
+    const float prev_fade_opacity = capture_fade_opacity;
+    capture_fade_opacity = 1.f;
     obs_source_video_render(context->transition);
+    capture_fade_opacity = prev_fade_opacity;
     capture_layers = nullptr;
     capture_count = 0;
     capture_seen = nullptr;
@@ -423,12 +482,18 @@ bool replay_capture(void *data, const SceneCaptureLayer *layers, size_t count) {
                 context->drawn.push_back(layers[i].original);
     } else
         for (size_t i = 0; i < count; ++i) {
-            // Only require masks for sources Move drew in this frame's colour pass.
+            // Only require masks for sources Move drew in this frame's color pass.
             const bool required = !context->filter || std::find(context->drawn.begin(), context->drawn.end(),
                                                                 layers[i].original) != context->drawn.end();
             if (required && layers[i].visible && !seen[i] && obs_source_get_width(layers[i].original) &&
                 obs_source_get_height(layers[i].original)) {
-                blog(LOG_DEBUG, "[Glowbox] Missing replay mask: %s", obs_source_get_name(layers[i].original));
+                if (!context->bridge || !context->bridge->warned) {
+                    const char *src_name = obs_source_get_name(layers[i].original);
+                    blog(LOG_WARNING, "[Glowbox] Move missing replay %s for '%s'",
+                         was_mask ? "coverage mask" : "mask", src_name && *src_name ? src_name : "unknown");
+                    if (context->bridge)
+                        context->bridge->warned = true;
+                }
                 return false;
             }
         }
@@ -441,6 +506,12 @@ bool replay(void *data, const SceneCaptureLayer *layers, size_t count) {
     auto *b = context->bridge;
     if (!b || (!b->replay_placements && !b->has_recursive_groups) || !f)
         return replay_capture(data, layers, count);
+    const bool prev_one_side = capture_one_side_glowbox;
+    capture_one_side_glowbox = b->one_side_glowbox;
+    struct OneSideScope {
+        bool prev;
+        ~OneSideScope() { capture_one_side_glowbox = prev; }
+    } one_side_scope{prev_one_side};
     PlacementReplayState state;
     state.endpoint_index = context->endpoint_index;
     state.group_moves = &b->group_moves;
@@ -448,8 +519,8 @@ bool replay(void *data, const SceneCaptureLayer *layers, size_t count) {
     auto validate = [&](bool ok) {
         if (state.mixed_plane_fade) {
             if (!b->warned)
-                blog(LOG_INFO, "[Glowbox] Camera parallax cannot split a Move Fade across subject and "
-                               "background planes; using ordinary Move rendering");
+                blog(LOG_WARNING, "[Glowbox] Camera parallax cannot split a Move Fade across subject and "
+                                  "background planes, using ordinary Move rendering");
             b->warned = true;
             b->ready = false;
         }
@@ -461,6 +532,9 @@ bool replay(void *data, const SceneCaptureLayer *layers, size_t count) {
     const uint32_t width = f->width, height = f->height;
     if (!width || !height)
         return false;
+    const uint32_t pad_x = f->rim_boundary_pad_x, pad_y = f->rim_boundary_pad_y;
+    const uint32_t raw_target_w = width + 2 * pad_x, raw_target_h = height + 2 * pad_y;
+    const auto clamped_target = clamp_capture_extent(raw_target_w, raw_target_h);
     if (!b->placement_replay)
         b->placement_replay = gs_texrender_create(GS_RGBA, GS_ZS_NONE);
     if (!b->placement_replay)
@@ -468,11 +542,11 @@ bool replay(void *data, const SceneCaptureLayer *layers, size_t count) {
     auto &order = state.observed_order;
     auto capture = [&](vec2 offset) {
         gs_texrender_reset(b->placement_replay);
-        if (!gs_texrender_begin(b->placement_replay, width, height))
+        if (!gs_texrender_begin(b->placement_replay, clamped_target.width, clamped_target.height))
             return false;
         vec4 zero{};
         gs_clear(GS_CLEAR_COLOR, &zero, 0, 0);
-        gs_ortho(0, float(width), 0, float(height), -100, 100);
+        gs_ortho(-float(pad_x), float(width + pad_x), -float(pad_y), float(height + pad_y), -100, 100);
         gs_matrix_translate3f(offset.x, offset.y, 0);
         const bool ok = replay_capture(data, layers, count);
         gs_texrender_end(b->placement_replay);
@@ -489,6 +563,7 @@ bool replay(void *data, const SceneCaptureLayer *layers, size_t count) {
     const bool srgb = gs_framebuffer_srgb_enabled(), linear = gs_set_linear_srgb(false);
     gs_enable_framebuffer_srgb(false);
     gs_blend_state_push();
+    gs_blend_op(GS_BLEND_OP_ADD);
     gs_blend_function(GS_BLEND_ONE, GS_BLEND_INVSRCALPHA);
     for (size_t begin = 0; begin < order.size() && ok;) {
         size_t end = begin + 1;
@@ -514,8 +589,14 @@ bool replay(void *data, const SceneCaptureLayer *layers, size_t count) {
                 gs_enable_framebuffer_srgb(true);
                 gs_effect_set_texture_srgb(image, texture);
             }
+            if (pad_x || pad_y) {
+                gs_matrix_push();
+                gs_matrix_translate3f(-float(pad_x), -float(pad_y), 0.f);
+            }
             while (gs_effect_loop(effect, "Draw"))
-                gs_draw_sprite(nullptr, 0, width, height);
+                gs_draw_sprite(nullptr, 0, raw_target_w, raw_target_h);
+            if (pad_x || pad_y)
+                gs_matrix_pop();
             if (!coverage) {
                 gs_enable_framebuffer_srgb(false);
                 gs_set_linear_srgb(false);
@@ -578,6 +659,10 @@ bool prepare_transition_captures(Bridge *b, bool *discovered = nullptr) {
         if (path) {
             effect = gs_effect_create_from_file(path, nullptr);
             bfree(path);
+        }
+        if (!effect && !b->warned) {
+            blog(LOG_WARNING, "[Glowbox] Move fade_transition.effect is missing or could not be compiled");
+            b->warned = true;
         }
     }
     // Attach helpers only after they all succeed, so a failed attempt can retry next frame.
@@ -700,8 +785,19 @@ bool prepare_child_layout(Bridge *b, obs_source_t *transition, uint32_t width, u
                 obs_source_release(z);
             }
     }
-    blog(LOG_DEBUG, "[Glowbox] Move public layout preparation: passes=%u nodes=%zu groups=%zu stable=%d",
-         passes, preparation.nodes.size(), b->group_moves.size(), ok && stable);
+    if (ok && stable) {
+        blog(LOG_DEBUG, "[Glowbox] Move public layout preparation: passes=%u nodes=%zu groups=%zu stable=1",
+             passes, preparation.nodes.size(), b->group_moves.size());
+    } else if (!b->warned) {
+        const char *from_name = b->from ? obs_source_get_name(b->from) : nullptr;
+        const char *to_name = b->to ? obs_source_get_name(b->to) : nullptr;
+        blog(LOG_WARNING,
+             "[Glowbox] Move public layout preparation failed for '%s' -> '%s': passes=%u nodes=%zu groups=%zu ok=%d stable=%d",
+             from_name && *from_name ? from_name : "unknown",
+             to_name && *to_name ? to_name : "unknown",
+             passes, preparation.nodes.size(), b->group_moves.size(), int(ok), int(stable));
+        b->warned = true;
+    }
     return ok && stable;
 }
 } // namespace
@@ -719,8 +815,12 @@ bool render_transition_endpoint(Bridge *b, TransitionEndpoint &endpoint, obs_sou
         auto *f = static_cast<Compositor *>(obs_obj_get_data(endpoint.treatment_filter));
         ReplayContext context{transition, f, {}, b, &endpoint == &b->endpoints[1] ? 1 : 0};
         ok = render_with_scene_capture(f, replay, &context, !b->replay_placements);
-    } else
+    } else {
+        const bool prev_one_side = capture_one_side_glowbox;
+        capture_one_side_glowbox = b && b->one_side_glowbox;
         obs_source_video_render(transition);
+        capture_one_side_glowbox = prev_one_side;
+    }
     gs_texrender_end(endpoint.output_target);
     return ok;
 }
@@ -790,6 +890,14 @@ bool prime_captures(Bridge *b, obs_source_t *parent, uint32_t w, uint32_t h) {
                 obs_source_video_render(parent);
                 gs_texrender_end(target);
                 initialized = prepare_transition_captures(b);
+            } else if (!b->warned) {
+                const char *from_name = b->from ? obs_source_get_name(b->from) : nullptr;
+                const char *to_name = b->to ? obs_source_get_name(b->to) : nullptr;
+                blog(LOG_WARNING,
+                     "[Glowbox] Move capture priming failed for '%s' -> '%s': output_target begin failed (%u x %u)",
+                     from_name && *from_name ? from_name : "unknown",
+                     to_name && *to_name ? to_name : "unknown", w, h);
+                b->warned = true;
             }
         }
         b->primed = initialized;

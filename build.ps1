@@ -40,7 +40,7 @@ if ($symbols.Count -lt 100) { throw 'Unexpected OBS DLL export table.' }
 if (Test-Path -LiteralPath "$Output/obs.lib") { Remove-Item -LiteralPath "$Output/obs.lib" }
 Invoke-Checked 'lib' @('/nologo', "/def:$Output/obs.def", '/machine:x64', "/out:$Output/obs.lib")
 $includes = @("/I$PSScriptRoot/src", "/I$PSScriptRoot/build-support", "/I$ObsSource/libobs")
-$common = @('/nologo', '/std:c++17', '/utf-8', '/EHsc', '/O2', '/MT', "/I$Output") + $includes
+$common = @('/nologo', '/std:c++17', '/utf-8', '/EHsc', '/O2', '/MT', "/DGLOWBOX_VERSION_TOKEN=$productVersion", "/I$Output") + $includes
 $nativeShaderRoot = Join-Path $PSScriptRoot 'shaders/native'
 $nativeEffect = [IO.File]::ReadAllText((Join-Path $nativeShaderRoot 'renderer.effect'))
 $localInclude = '(?m)^[ \t]*#include[ \t]+"([A-Za-z0-9_-]+\.effect)"[ \t]*\r?$'
@@ -64,6 +64,8 @@ $header.Add('};')
 $pluginDir = Join-Path $Output 'plugin/obs-plugins/64bit'
 $dataDir = Join-Path $Output 'plugin/data/obs-plugins/glowbox'
 New-Item -ItemType Directory -Force -Path $pluginDir, $dataDir | Out-Null
+$objectsDir = Join-Path $Output 'objects'
+if (Test-Path -LiteralPath $objectsDir) { Remove-Item -LiteralPath $objectsDir -Recurse -Force }
 $objects = @()
 $sourceRoot = Join-Path $PSScriptRoot 'src'
 foreach ($source in (Get-ChildItem -LiteralPath $sourceRoot -Filter '*.cpp' -Recurse | Sort-Object Name, FullName)) {

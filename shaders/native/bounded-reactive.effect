@@ -7,6 +7,7 @@ uniform texture2d bounded_follow;
 uniform texture2d bounded_mask;
 uniform texture2d bounded_overrides;
 uniform bool bounded_has_overrides;
+uniform bool bounded_split_overrides = false;
 uniform float bounded_spatial_amount;
 uniform float bounded_strength;
 uniform float bounded_follow_amount;
@@ -61,7 +62,7 @@ float3 BoundedReactiveWeighted(float3 baseline, float2 uv, float participation) 
     if (bounded_has_overrides) {
         float4 custom=bounded_overrides.SampleLevel(bounded_sampler,uv,0.0);
         color_receive=saturate(custom.b/max(custom.a-custom.r,.00001));
-        exposure_receive=color_receive;
+        exposure_receive=bounded_split_overrides ? saturate(custom.g/max(custom.a-custom.r,.00001)) : color_receive;
     }
     if (bounded_has_atmosphere) {
         float4 particles = bounded_atmosphere.SampleLevel(bounded_sampler, uv, 0.0);

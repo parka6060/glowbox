@@ -67,7 +67,6 @@ bool load_symbol_material(Atmosphere::SymbolMaterial &material, const char *file
     char *path = obs_module_file(filename);
     // Keep file ownership inside the plugin's CRT, OBS may use a different Windows runtime.
     std::ifstream file(path ? std::filesystem::u8path(path) : std::filesystem::path{}, std::ios::binary);
-    bfree(path);
     std::vector<uint8_t> pixels(256 * 2048 * 4); // Two binary16 channels per texel.
     const bool valid = file.read(reinterpret_cast<char *>(pixels.data()), pixels.size()) &&
                        file.peek() == std::ifstream::traits_type::eof();
@@ -76,11 +75,19 @@ bool load_symbol_material(Atmosphere::SymbolMaterial &material, const char *file
         material.texture = gs_texture_create(256, 2048, GS_RG16F, 1, &data, 0);
     }
     if (!material.texture) {
-        if (!material.retry_after_ns)
-            blog(LOG_WARNING, "[Glowbox] Cannot load %s. Retrying every two seconds while in use.", filename);
+        if (!material.retry_after_ns) {
+            const char *reason = !path ? "module file path unavailable"
+                                 : !file.is_open() ? "file missing or unreadable"
+                                 : !valid ? "unexpected file size or format"
+                                 : "GPU texture creation failed";
+            blog(LOG_WARNING, "[Glowbox] Cannot load %s at '%s' (%s). Retrying every two seconds while in use.",
+                 filename, path ? path : "null", reason);
+        }
         material.retry_after_ns = now + 2000000000ULL;
+        bfree(path);
         return false;
     }
+    bfree(path);
     material.retry_after_ns = 0;
     return true;
 }
@@ -299,6 +306,7 @@ bool prepare_colour(Compositor *f, gs_texture_t *input) {
     gs_effect_set_vec2(p.particle_colour_size, &size);
     gs_effect_set_texture(p.auto_image, matching ? gs_texrender_get_texture(f->color_sample) : input);
     gs_blend_state_push();
+    gs_blend_op(GS_BLEND_OP_ADD);
     gs_blend_function(GS_BLEND_ONE, GS_BLEND_ZERO);
     a->colour_ready = render_pass(f, a->colour, input, width, height + 1, "ParticleColourField");
     gs_blend_state_pop();
@@ -328,6 +336,7 @@ bool render_particle_mask(Compositor *f, gs_texture_t *input, bool lit,
     auto *a = f->atmosphere;
     if (!begin_clear_target(target, GS_RGBA, f->width, f->height, f->width, f->height)) return false;
     gs_blend_state_push();
+    gs_blend_op(GS_BLEND_OP_ADD);
     gs_blend_function(GS_BLEND_ONE, GS_BLEND_INVSRCALPHA);
     // Single-pass coverage matches unified particle body and glow opacity.
     for (const auto &placement : a->placements) {
@@ -414,6 +423,7 @@ bool prepare_screen_exclusion(Compositor *f, gs_texture_t *input, bool lit, bool
     }
     if (!begin_clear_target(a->screen_excluded, GS_RGBA16F, f->width, f->height, f->width, f->height)) return false;
     gs_blend_state_push();
+    gs_blend_op(GS_BLEND_OP_ADD);
     bool valid = true;
     // Match the existing body-over and additive-emission order, retaining full body coverage.
     for (bool body : {true, false}) {
@@ -477,6 +487,7 @@ bool draw_particle_placement(Compositor *f, const ParticlePlacement &placement, 
         gs_effect_set_float(p.particle_light_range, s.light_range);
         gs_effect_set_bool(p.particle_light_group_clip, !placement.group_path.empty());
         gs_effect_set_float(p.particle_receiver_plane, receiver == 0 ? spotlight_plane_scale(f) : 1.f);
+        gs_effect_set_bool(p.particle_receiver_is_subject, receiver == 0);
         const char *technique = lighting ? "ParticleLight" : particle_technique(s, placement_is_treated(f, placement));
         while (gs_effect_loop(f->effect, technique)) gs_draw(GS_TRIS, 0, count * 6);
     }
@@ -545,6 +556,7 @@ bool composite_material_sources(Compositor *f, gs_texture_t *input, bool lit, bo
         if (!placement_has_material(placement)) continue;
         if (!begin_clear_target(a->material_layer, GS_RGBA16F, f->width, f->height, f->width, f->height)) return false;
         gs_blend_state_push();
+        gs_blend_op(GS_BLEND_OP_ADD);
         gs_blend_function(GS_BLEND_ONE, GS_BLEND_INVSRCALPHA);
         const bool drawn = draw_particle_placement(f, placement, input, lit, true, false, 0);
         gs_load_indexbuffer(nullptr);
@@ -574,6 +586,7 @@ bool render_protected_particle_layer(Compositor *f, const ParticlePlacement &pla
                                      gs_texture_t *input, bool body, gs_texrender_t *&target) {
     if (!begin_clear_target(target, GS_RGBA16F, f->width, f->height, f->width, f->height)) return false;
     gs_blend_state_push();
+    gs_blend_op(GS_BLEND_OP_ADD);
     gs_blend_function_separate(GS_BLEND_ONE, body ? GS_BLEND_INVSRCALPHA : GS_BLEND_ONE,
                                GS_BLEND_ONE, GS_BLEND_INVSRCALPHA);
     const bool drawn = draw_particle_placement(f, placement, input, false, body, false, 0);
@@ -619,6 +632,7 @@ void bind_particles(Compositor *f, const ParticlePlacement &placement, gs_textur
     gs_effect_set_bool(p.particle_volume, s.volume);
     gs_effect_set_float(p.particle_depth_scale, s.depth_scale);
     gs_effect_set_bool(p.particle_behind_subject, s.depth_placement == int(DepthPlacement::FollowBehind));
+    gs_effect_set_float(p.particle_behind_subject_weight, s.behind_subject_weight);
     gs_effect_set_int(p.particle_cast_light_depth, s.cast_light_depth);
     gs_effect_set_float(p.particle_size, s.size);
     gs_effect_set_int(p.particle_shape, s.shape);
@@ -766,7 +780,16 @@ gs_texture_t *atmosphere_screen_emission(Compositor *f, gs_texture_t *input) {
     auto *a = f->atmosphere;
     if (!a || !a->ready) return input;
     if (!a->screen_output) a->screen_output = gs_texrender_create(GS_RGBA16F, GS_ZS_NONE);
-    if (!a->screen_output) return nullptr;
+    if (!a->screen_output) {
+        if (!a->screen_emission_failed) {
+            auto *parent = f->source ? obs_filter_get_parent(f->source) : nullptr;
+            const char *scene_name = parent ? obs_source_get_name(parent) : nullptr;
+            blog(LOG_WARNING, "[Glowbox] Scene '%s': Atmosphere screen_output allocation failed (%u x %u)",
+                 scene_name && *scene_name ? scene_name : "unknown", f->width, f->height);
+        }
+        a->screen_emission_failed = true;
+        return input;
+    }
     const auto &p = ensure_atmosphere_params(f);
     const bool has_emission = a->has_emission && a->field != nullptr;
     gs_effect_set_texture(p.source_screen_mask, f->subject_texture);
@@ -782,8 +805,18 @@ gs_texture_t *atmosphere_screen_emission(Compositor *f, gs_texture_t *input) {
     gs_effect_set_bool(p.particle_has_material_exclusion, a->material_exclusion_ready);
     gs_effect_set_texture(p.particle_material_exclusion,
                           a->material_exclusion_ready ? gs_texrender_get_texture(a->material_exclusion) : input);
-    return render_pass(f, a->screen_output, input, f->width, f->height, "ParticleScreenEmission")
-        ? gs_texrender_get_texture(a->screen_output) : nullptr;
+    if (!render_pass(f, a->screen_output, input, f->width, f->height, "ParticleScreenEmission")) {
+        if (!a->screen_emission_failed) {
+            auto *parent = f->source ? obs_filter_get_parent(f->source) : nullptr;
+            const char *scene_name = parent ? obs_source_get_name(parent) : nullptr;
+            blog(LOG_WARNING, "[Glowbox] Scene '%s': Atmosphere ParticleScreenEmission pass failed (%u x %u)",
+                 scene_name && *scene_name ? scene_name : "unknown", f->width, f->height);
+        }
+        a->screen_emission_failed = true;
+        return input;
+    }
+    a->screen_emission_failed = false;
+    return gs_texrender_get_texture(a->screen_output);
 }
 
 gs_texture_t *atmosphere_reactive_mask(Compositor *f) {
@@ -825,8 +858,15 @@ void release_awaiting_burst_draws(Atmosphere *a) {
 gs_texture_t *apply_atmosphere(Compositor *f, gs_texture_t *input) {
     auto *a = f->atmosphere;
     if (!a) return input;
-    const auto failed = [&]() {
-        if (!a->failed) blog(LOG_WARNING, "[Glowbox] Atmosphere unavailable. Showing the input scene until rendering recovers.");
+    const auto failed = [&](const char *stage) {
+        if (!a->failed) {
+            auto *parent = f->source ? obs_filter_get_parent(f->source) : nullptr;
+            const char *scene_name = parent ? obs_source_get_name(parent) : nullptr;
+            blog(LOG_WARNING,
+                 "[Glowbox] Scene '%s': Atmosphere %s stage failed (%u x %u). Showing input scene until recovery",
+                 scene_name && *scene_name ? scene_name : "unknown",
+                 stage ? stage : "unknown", f->width, f->height);
+        }
         a->failed = true;
         return input;
     };
@@ -888,18 +928,23 @@ gs_texture_t *apply_atmosphere(Compositor *f, gs_texture_t *input) {
         destroy_texrender(a->protected_emission);
         destroy_texrender(a->protected_result);
         destroy_texrender(a->protected_scratch);
+        a->protected_failed = false;
     }
     if (!visible) {
         destroy_inactive_atmosphere_targets(a);
         release_awaiting_burst_draws(a);
+        a->failed = false;
+        a->screen_emission_failed = false;
+        a->protected_failed = false;
         return input;
     }
     if (subject_field_needed &&
-        !prepare_subject_field(f, input, knock_needed, contacts_needed, avoid_alpha_needed) &&
-        knock_needed)
-        return failed();
-    if (!prepare_custom_atlases(*a) || !prepare_particle_buffers(f))
-        return failed();
+        !prepare_subject_field(f, input, knock_needed, contacts_needed, avoid_alpha_needed))
+        return failed("subject_field");
+    if (!prepare_custom_atlases(*a))
+        return failed("custom_atlases");
+    if (!prepare_particle_buffers(f))
+        return failed("particle_buffers");
     const bool any_live = std::any_of(a->placements.begin(), a->placements.end(), [](const auto &p) {
         return p.opacity > 0 && p.settings.opacity > 0 &&
                ((p.draw_count > 0 && p.vertices) || (p.splash_count > 0 && p.splash_vertices));
@@ -907,10 +952,15 @@ gs_texture_t *apply_atmosphere(Compositor *f, gs_texture_t *input) {
     if (!any_live) {
         destroy_inactive_atmosphere_targets(a);
         release_awaiting_burst_draws(a);
+        a->failed = false;
+        a->screen_emission_failed = false;
+        a->protected_failed = false;
         return input;
     }
-    if (!prepare_coverage(f) || !prepare_colour(f, input))
-        return failed();
+    if (!prepare_coverage(f))
+        return failed("coverage");
+    if (!prepare_colour(f, input))
+        return failed("color_field");
     unsigned material_sources = 0;
     float material_contribution = 1;
     ParticleBlend blend = ParticleBlend::Normal;
@@ -928,14 +978,15 @@ gs_texture_t *apply_atmosphere(Compositor *f, gs_texture_t *input) {
         (!ordered_materials || (f->screen_mode != 0 && f->screen_opacity > 0));
     if (ordered_materials && !needs_combined_body) destroy_texrender(a->body);
     if (!a->combined) a->combined = gs_texrender_create(GS_RGBA16F, GS_ZS_NONE);
-    if (!a->combined) return failed();
+    if (!a->combined) return failed("combined_alloc");
     if (a->has_emission && !a->field) a->field = gs_texrender_create(GS_RGBA16F, GS_ZS_NONE);
-    if (a->has_emission && !a->field) return failed();
+    if (a->has_emission && !a->field) return failed("field_alloc");
     if (needs_combined_body && !a->body) a->body = gs_texrender_create(GS_RGBA16F, GS_ZS_NONE);
-    if (needs_combined_body && !a->body) return failed();
+    if (needs_combined_body && !a->body) return failed("body_alloc");
     if (a->has_lighting && !a->lighting) a->lighting = gs_texrender_create(GS_RGBA16F, GS_ZS_NONE);
-    if (a->has_lighting && !a->lighting) return failed();
+    if (a->has_lighting && !a->lighting) return failed("lighting_alloc");
     gs_texrender_t *targets[] = {a->field, a->body, a->lighting};
+    const char *pass_stages[] = {"emission_pass", "body_pass", "lighting_pass"};
     for (int pass = 0; pass < 3; ++pass) {
         const bool emission = pass == 0;
         const bool body = pass == 1;
@@ -947,8 +998,9 @@ gs_texture_t *apply_atmosphere(Compositor *f, gs_texture_t *input) {
         const uint32_t height = lighting ? std::max(1u, std::min(180u, f->height / 6)) : f->height;
         const uint32_t width = lighting ? std::max(1u, uint32_t(uint64_t(f->width) * height / f->height)) : f->width;
         if (!begin_clear_target(target, GS_RGBA16F, width, lighting ? height * 2 : height, f->width, f->height))
-            return failed();
+            return failed(pass_stages[pass]);
         gs_blend_state_push();
+        gs_blend_op(GS_BLEND_OP_ADD);
         gs_blend_function_separate(GS_BLEND_ONE, body ? GS_BLEND_INVSRCALPHA : GS_BLEND_ONE, GS_BLEND_ONE, GS_BLEND_INVSRCALPHA);
         gs_load_indexbuffer(a->particle_indices);
         // Subject light occupies the top half, background light occupies the bottom.
@@ -969,7 +1021,7 @@ gs_texture_t *apply_atmosphere(Compositor *f, gs_texture_t *input) {
                     gs_load_vertexbuffer(nullptr);
                     gs_blend_state_pop();
                     gs_texrender_end(target);
-                    return failed();
+                    return failed(pass_stages[pass]);
                 }
             }
         }
@@ -985,17 +1037,18 @@ gs_texture_t *apply_atmosphere(Compositor *f, gs_texture_t *input) {
         destroy_texrender(a->material_exclusion);
         destroy_texrender(a->material_exclusion_scratch);
     }
-    if (!prepare_particle_masks(f, input, lit) || !prepare_screen_exclusion(f, input, lit, blended_material)) return failed();
+    if (!prepare_particle_masks(f, input, lit)) return failed("particle_masks");
+    if (!prepare_screen_exclusion(f, input, lit, blended_material)) return failed("screen_exclusion");
     if (ordered_materials) {
-        if (!composite_material_sources(f, input, lit, track_exclusion)) return failed();
+        if (!composite_material_sources(f, input, lit, track_exclusion)) return failed("composite_materials");
     } else {
         // Normal scenes and a single blended source retain the original render-pass count.
         destroy_texrender(a->material_layer);
         destroy_texrender(a->material_surface);
         auto *body = a->has_body ? gs_texrender_get_texture(a->body) : nullptr;
-        if (track_exclusion && !track_material_exclusion(f, input, body, blend, true, material_contribution)) return failed();
+        if (track_exclusion && !track_material_exclusion(f, input, body, blend, true, material_contribution)) return failed("track_material_exclusion");
         bind_particle_composite(f, input, body, blend, true, false);
-        if (!render_pass(f, a->combined, input, f->width, f->height, "CompositeParticles")) return failed();
+        if (!render_pass(f, a->combined, input, f->width, f->height, "CompositeParticles")) return failed("composite_particles");
     }
     a->failed = false;
     a->ready = true;
@@ -1007,10 +1060,16 @@ bool atmosphere_has_protected(Compositor *f) {
     return f->atmosphere && f->atmosphere->ready && f->atmosphere->has_protected;
 }
 
+bool atmosphere_has_failure(const Compositor *f) {
+    return f && f->atmosphere &&
+           (f->atmosphere->failed || f->atmosphere->screen_emission_failed || f->atmosphere->protected_failed);
+}
+
 bool draw_protected_atmosphere(Compositor *f, gs_texture_t *input) {
     auto *a = f->atmosphere;
     auto *surface = input;
     gs_blend_state_push();
+    gs_blend_op(GS_BLEND_OP_ADD);
     gs_blend_function(GS_BLEND_ONE, GS_BLEND_ZERO);
     bool valid = true;
     // Source Controls protect authored material and glow. Depth, contacts and Cast Light retain their owners.
@@ -1049,7 +1108,18 @@ bool draw_protected_atmosphere(Compositor *f, gs_texture_t *input) {
         surface = gs_texrender_get_texture(target);
     }
     gs_blend_state_pop();
-    if (!valid) return false;
+    if (!valid) {
+        if (!a->protected_failed) {
+            auto *parent = f->source ? obs_filter_get_parent(f->source) : nullptr;
+            const char *scene_name = parent ? obs_source_get_name(parent) : nullptr;
+            blog(LOG_WARNING, "[Glowbox] Scene '%s': Atmosphere protected composite failed (%u x %u)",
+                 scene_name && *scene_name ? scene_name : "unknown", f->width, f->height);
+        }
+        a->protected_failed = true;
+        surface = input;
+    } else {
+        a->protected_failed = false;
+    }
     gs_effect_set_texture(ensure_atmosphere_params(f).image, surface);
     while (gs_effect_loop(f->effect, "Copy")) gs_draw_sprite(surface, 0, f->width, f->height);
     return true;

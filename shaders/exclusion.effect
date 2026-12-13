@@ -1,4 +1,5 @@
 uniform bool exclusion_has_atmosphere;
+uniform bool exclusion_has_blended = false;
 // Composite these captures in the original scene order.
 uniform float protected_value;
 uniform float spill_value;
@@ -12,7 +13,9 @@ uniform float spill_gain;
 
 float4 SourceLayerAt(float4 sample, float2 source_uv, float2 raster_position) {
     float4 color = LayerColor(SourceCorrection(sample), source_uv);
-    if (source_reactive_amount > 0 && reactive_strength > 0) {
+    if (source_reactive_amount > 0 &&
+        (reactive_strength > 0 || (bounded_pipeline && bounded_follow_amount > 0) ||
+         (!bounded_pipeline && follow_amount > 0))) {
         float2 uv = raster_position / source_canvas;
         float3 linear_rgb = ToLinear(saturate(color.rgb / max(color.a, .00001)));
         if (bounded_pipeline) {
@@ -114,7 +117,7 @@ technique ParticleScreenEmission { pass { vertex_shader = VS(v); pixel_shader = 
 float4 ExclusionEmission(Vertex v) : TARGET {
     float4 color = image.Sample(linear_sampler, v.uv);
     float4 mask = protection_mask.Sample(linear_sampler, v.uv);
-    float coverage = exclusion_has_atmosphere ? color.a : mask.a;
+    float coverage = exclusion_has_atmosphere ? color.a : (exclusion_has_blended ? max(color.a, mask.a) : mask.a);
     float unprotected = saturate(1 - mask.r / max(coverage, .00001));
     // Keep the same straight-RGB/coverage representation as ordinary preparation.
     // Extraction weights coverage once, before its nonlinear light operations.

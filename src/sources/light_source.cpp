@@ -472,7 +472,7 @@ struct LightItems {
     }
 };
 bool retain_light_item(obs_scene_t *, obs_sceneitem_t *item, void *data) {
-    if (obs_sceneitem_visible(item)) {
+    if (sceneitem_visible_or_hiding(item)) {
         obs_sceneitem_addref(item);
         static_cast<LightItems *>(data)->items.push_back(item);
     }
@@ -481,7 +481,7 @@ bool retain_light_item(obs_scene_t *, obs_sceneitem_t *item, void *data) {
 void scan_lights(obs_scene_t *, Search &);
 bool find_light(obs_scene_t *, obs_sceneitem_t *item, void *data) {
     auto &s = *static_cast<Search *>(data);
-    if (!obs_sceneitem_visible(item))
+    if (!sceneitem_visible_or_hiding(item))
         return true;
     auto *source = obs_sceneitem_get_source(item);
     if (!strcmp(obs_source_get_unversioned_id(source), light_id)) {
@@ -546,6 +546,7 @@ struct Connection {
 struct CompositorSearch {
     bool blocked = false;
     bool connected = false;
+    obs_source_t *compositor = nullptr;
 };
 void find_compositor(obs_source_t *, obs_source_t *filter, void *data) {
     auto &search = *static_cast<CompositorSearch *>(data);
@@ -553,10 +554,12 @@ void find_compositor(obs_source_t *, obs_source_t *filter, void *data) {
         return;
     if (!obs_source_enabled(filter) || (obs_source_get_output_flags(filter) & OBS_SOURCE_VIDEO) == 0)
         return;
-    if (!strcmp(obs_source_get_unversioned_id(filter), "glowbox_compositor_filter"))
+    if (!strcmp(obs_source_get_unversioned_id(filter), "glowbox_compositor_filter")) {
         search.connected = true;
-    else
+        search.compositor = obs_source_get_ref(filter);
+    } else {
         search.blocked = true;
+    }
 }
 bool inspect_connection(void *data, obs_source_t *source) {
     auto &c = *static_cast<Connection *>(data);
@@ -570,22 +573,39 @@ bool inspect_connection(void *data, obs_source_t *source) {
     if (!s.found)
         return true;
     ++c.scenes;
-    const std::string name = obs_source_get_name(source);
+    const char *raw_name = obs_source_get_name(source);
+    const std::string name = raw_name && *raw_name ? std::string(raw_name) : std::string("unknown");
     CompositorSearch compositor{};
     obs_source_enum_filters(source, find_compositor, &compositor);
+    const gs_color_space preferred[] = {GS_CS_SRGB};
+    obs_video_info video = {};
+    const bool sdr = obs_source_get_color_space(source, 1, preferred) == GS_CS_SRGB;
+    const bool canvas_match = !obs_get_video_info(&video) ||
+        (obs_source_get_base_width(source) == video.base_width &&
+         obs_source_get_base_height(source) == video.base_height);
     if (!compositor.connected)
         c.messages.push_back(name + ": add and enable Glowbox Compositor above any active filters in the scene's filter list.");
+    else if (source_protection(source) != SourceProtection::None)
+        c.messages.push_back(name + ": this scene is excluded from Glowbox via Source Controls.");
+    else if (!sdr)
+        c.messages.push_back(name + ": Glowbox currently supports SDR scenes only.");
+    else if (!canvas_match)
+        c.messages.push_back(name + ": scene dimensions must match the OBS canvas size.");
+    else if (!obs_obj_get_data(compositor.compositor))
+        c.messages.push_back(name + ": Glowbox Compositor could not start. Check this scene's Filters.");
     else if (!s.source || s.radius <= 0)
         c.messages.push_back(name + ": remove cropping and give the Light source a nonzero size.");
-    else if (s.source != c.light)
-        c.messages.push_back(name + ": inactive. Using " + obs_source_get_name(s.source) +
+    else if (s.source != c.light) {
+        const char *active_name = obs_source_get_name(s.source);
+        c.messages.push_back(name + ": inactive. Using " + (active_name && *active_name ? active_name : "another light") +
                              ". Hide other lights or move this uncropped light above them.");
-    else {
+    } else {
         c.messages.push_back("Connected to " + name + " Compositor.");
         if (s.count > 1)
             c.messages.push_back(name +
                                  ": only this light is active. Other visible Glowbox Lights are ignored.");
     }
+    obs_source_release(compositor.compositor);
     return true;
 }
 std::string light_status(obs_source_t *source) {
@@ -627,20 +647,31 @@ bool resolve_scene_light(Compositor *f, obs_scene_t *scene) {
     matrix4_identity(&search.parent);
     scan_lights(scene, search);
     if (!search.count) {
-        f->light_conflict_logged = false;
+        f->light_conflict_state = 0;
         return false;
     }
     const bool valid = search.source && search.radius > 0;
+    auto *parent = f->source ? obs_filter_get_parent(f->source) : nullptr;
+    const char *scene_name = parent ? obs_source_get_name(parent) : nullptr;
     if (!valid) {
-        if (!f->light_conflict_logged)
-            blog(LOG_WARNING, "[Glowbox] No usable Light placement: remove cropping and check its size");
-        f->light_conflict_logged = true;
+        if (f->light_conflict_state != 1) {
+            const char *light_name = search.source ? obs_source_get_name(search.source) : nullptr;
+            blog(LOG_WARNING,
+                 "[Glowbox] Scene '%s': no usable Light placement on '%s' (%s)",
+                 scene_name && *scene_name ? scene_name : "unknown",
+                 light_name && *light_name ? light_name : "unknown",
+                 search.source ? "zero radius" : "fully cropped or invalid transform");
+        }
+        f->light_conflict_state = 1;
         return false;
     }
-    if (search.count > 1 && !f->light_conflict_logged)
-        blog(LOG_WARNING, "[Glowbox] Multiple visible Lights: using topmost usable light '%s'",
-             obs_source_get_name(search.source));
-    f->light_conflict_logged = search.count > 1;
+    if (search.count > 1 && f->light_conflict_state != 2) {
+        const char *top_name = obs_source_get_name(search.source);
+        blog(LOG_WARNING, "[Glowbox] Scene '%s': multiple visible Lights (%u), using topmost usable light '%s'",
+             scene_name && *scene_name ? scene_name : "unknown", search.count,
+             top_name && *top_name ? top_name : "unknown");
+    }
+    f->light_conflict_state = search.count > 1 ? 2 : 0;
     const float w = (float)obs_source_get_width(obs_scene_get_source(scene));
     const float h = (float)obs_source_get_height(obs_scene_get_source(scene));
     if (w <= 0 || h <= 0)

@@ -1,5 +1,6 @@
 #include "bounded_setting.hpp"
 #include "compositor/compositor.hpp"
+#include <util/platform.h>
 
 namespace glowbox {
 static void update_scene_color_defaults(obs_data_t *settings) {
@@ -186,6 +187,7 @@ void update_settings(void *data, obs_data_t *s) {
     update_color_reference(f, s);
     f->color_sample_elapsed = .1f;
     f->processed = false;
+    f->last_settings_edit_ns.store(os_gettime_ns(), std::memory_order_relaxed);
 }
 void default_settings(obs_data_t *s) {
     obs_data_set_default_bool(s, "experimental_bounded_reactive", true);

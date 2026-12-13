@@ -606,6 +606,7 @@ ParticleSettings read_particle_settings(obs_data_t *s) {
             obs_data_get_int(s, "depth_placement") == int(DepthPlacement::CustomRange);
         p.depth_placement = explicit_range ? int(DepthPlacement::CustomRange) : infer_depth_placement(p.near_depth, p.far_depth);
     }
+    p.behind_subject_weight = p.depth_placement == int(DepthPlacement::FollowBehind) ? 0.f : 1.f;
     const auto blend = obs_data_get_int(s, "material_blend");
     p.material_blend = blend >= 0 && blend <= 2 ? ParticleBlend(blend) : ParticleBlend::Normal;
     if (obs_data_has_user_value(s, "fade_timing"))
@@ -698,6 +699,7 @@ ParticleSettings lerp_particle_settings(const ParticleSettings &a, const Particl
     out.depth_placement = (follows_subject(a.depth_placement) && a.depth_placement == b.depth_placement)
         ? a.depth_placement
         : infer_depth_placement(out.near_depth, out.far_depth);
+    out.behind_subject_weight = lerp_f(a.behind_subject_weight, b.behind_subject_weight, u);
     out.legacy_drift = a.legacy_drift && b.legacy_drift;
     const bool a_area = a.area_mode == int(ParticleAreaMode::SpawnArea) && a.area.active;
     const bool b_area = b.area_mode == int(ParticleAreaMode::SpawnArea) && b.area.active;

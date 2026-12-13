@@ -150,4 +150,17 @@ void ParticleEmitter::tick(double seconds, bool waiting_for_art) {
     // A captured swipe belongs to the next video tick, including at 15 fps.
     subject_motion.valid = false;
 }
+
+void ParticleEmitter::adopt_emitter_state(const ParticleEmitter &source) {
+    settings = source.settings;
+    time = source.time;
+    motion_speed = source.motion_speed > 0.f ? source.motion_speed : motion_speed;
+    subject_plane = source.subject_plane;
+    placed = source.placed;
+    burst_start = source.burst_start;
+    pending_avoid_generation = source.pending_avoid_generation;
+    subject_space = source.subject_space;
+    motion = source.motion;
+    ++revision;
+}
 }
