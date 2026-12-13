@@ -5,6 +5,12 @@
 #include "effects/atmosphere.hpp"
 #include "compositor/shader_preparation.hpp"
 
+#ifndef GLOWBOX_VERSION_TOKEN
+#define GLOWBOX_VERSION_TOKEN 0.9.1
+#endif
+#define GLOWBOX_STRINGIFY_INNER(x) #x
+#define GLOWBOX_STRINGIFY(x) GLOWBOX_STRINGIFY_INNER(x)
+
 OBS_DECLARE_MODULE()
 
 MODULE_EXPORT const char *obs_module_name(void) {
@@ -16,6 +22,7 @@ MODULE_EXPORT const char *obs_module_description(void) {
 }
 
 MODULE_EXPORT bool obs_module_load(void) {
+    blog(LOG_INFO, "[Glowbox] you're running version %s!", GLOWBOX_STRINGIFY(GLOWBOX_VERSION_TOKEN));
     glowbox::load_loading_images();
     glowbox::register_layer_source();
     glowbox::register_light_source();

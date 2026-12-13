@@ -31,7 +31,7 @@
     </Control>
   </Dialog>
 
-  <Dialog Id="CancelDlg" Width="384" Height="234" Title="Glowbox Setup">
+  <Dialog Id="GlowboxCancelDlg" Width="384" Height="234" Title="Glowbox Setup">
     <Control Id="No" Type="PushButton" X="296" Y="207" Width="78" Height="17" Text="&amp;Continue setup" Default="yes" Cancel="yes">
       <Publish Event="EndDialog" Value="Return">1</Publish>
     </Control>
@@ -43,7 +43,7 @@
     </Control>
   </Dialog>
 
-  <Dialog Id="UserExit" Width="384" Height="234" Title="Glowbox Setup">
+  <Dialog Id="GlowboxUserExit" Width="384" Height="234" Title="Glowbox Setup">
     <Control Id="Finish" Type="PushButton" X="318" Y="207" Width="56" Height="17" Text="&amp;Finish" Default="yes" Cancel="yes">
       <Publish Event="EndDialog" Value="Exit">1</Publish>
     </Control>
@@ -52,7 +52,7 @@
     <Control Id="Description" Type="Text" X="201" Y="106" Width="173" Height="70" Text="Run the installer again when you&apos;re ready." />
   </Dialog>
 
-  <Dialog Id="FatalError" Width="384" Height="234" Title="Glowbox Setup">
+  <Dialog Id="GlowboxFatalError" Width="384" Height="234" Title="Glowbox Setup">
     <Control Id="Finish" Type="PushButton" X="318" Y="207" Width="56" Height="17" Text="&amp;Finish" Default="yes" Cancel="yes">
       <Publish Event="EndDialog" Value="Exit">1</Publish>
     </Control>
@@ -97,7 +97,7 @@
     </Control>
   </Dialog>
 
-  <Dialog Id="WaitForCostingDlg" Width="384" Height="234" Title="Glowbox Setup">
+  <Dialog Id="GlowboxWaitForCostingDlg" Width="384" Height="234" Title="Glowbox Setup">
     <Control Id="Return" Type="PushButton" X="318" Y="207" Width="56" Height="17" Text="Return" Default="yes" Cancel="yes">
       <Publish Event="EndDialog" Value="Exit">1</Publish>
     </Control>
@@ -106,7 +106,7 @@
     <Control Id="Description" Type="Text" X="201" Y="106" Width="173" Height="70" Text="Windows is calculating how much space Glowbox needs." />
   </Dialog>
 
-  <Dialog Id="OutOfDiskDlg" Width="384" Height="234" Title="Glowbox Setup">
+  <Dialog Id="GlowboxOutOfDiskDlg" Width="384" Height="234" Title="Glowbox Setup">
     <Control Id="OK" Type="PushButton" X="318" Y="207" Width="56" Height="17" Text="OK" Default="yes" Cancel="yes">
       <Publish Event="EndDialog" Value="Return">1</Publish>
     </Control>
@@ -116,28 +116,27 @@
     <Control Id="VolumeList" Type="VolumeCostList" X="201" Y="86" Width="173" Height="107" Text="{55}{50}{50}{50}{50}" Sunken="yes" Fixed="yes" Remote="yes" />
   </Dialog>
 
-  <Dialog Id="ErrorDlg" Width="384" Height="234" Title="Glowbox Setup" ErrorDialog="yes">
-    <Control Id="ErrorText" Type="Text" X="201" Y="48" Width="173" Height="146" Text="Information text" NoPrefix="yes" TabSkip="no" />
-    <?include Portrait.wxi?>
-    <Control Id="A" Type="PushButton" X="318" Y="207" Width="56" Height="17" Text="Abort" TabSkip="yes">
+  <Dialog Id="GlowboxErrorDlg" Width="270" Height="105" Title="Glowbox Setup" ErrorDialog="yes">
+    <Control Id="ErrorText" Type="Text" X="48" Y="15" Width="205" Height="60" Text="Information text" NoPrefix="yes" TabSkip="no" />
+    <Control Id="A" Type="PushButton" X="100" Y="80" Width="56" Height="17" Text="Abort" TabSkip="yes">
       <Publish Event="EndDialog" Value="ErrorAbort">1</Publish>
     </Control>
-    <Control Id="C" Type="PushButton" X="318" Y="207" Width="56" Height="17" Text="Cancel" TabSkip="yes">
+    <Control Id="C" Type="PushButton" X="100" Y="80" Width="56" Height="17" Text="Cancel" TabSkip="yes">
       <Publish Event="EndDialog" Value="ErrorCancel">1</Publish>
     </Control>
-    <Control Id="I" Type="PushButton" X="318" Y="207" Width="56" Height="17" Text="Ignore" TabSkip="yes">
+    <Control Id="I" Type="PushButton" X="100" Y="80" Width="56" Height="17" Text="Ignore" TabSkip="yes">
       <Publish Event="EndDialog" Value="ErrorIgnore">1</Publish>
     </Control>
-    <Control Id="N" Type="PushButton" X="318" Y="207" Width="56" Height="17" Text="No" TabSkip="yes">
+    <Control Id="N" Type="PushButton" X="100" Y="80" Width="56" Height="17" Text="No" TabSkip="yes">
       <Publish Event="EndDialog" Value="ErrorNo">1</Publish>
     </Control>
-    <Control Id="O" Type="PushButton" X="318" Y="207" Width="56" Height="17" Text="OK" TabSkip="yes">
+    <Control Id="O" Type="PushButton" X="100" Y="80" Width="56" Height="17" Text="OK" TabSkip="yes">
       <Publish Event="EndDialog" Value="ErrorOk">1</Publish>
     </Control>
-    <Control Id="R" Type="PushButton" X="318" Y="207" Width="56" Height="17" Text="Retry" TabSkip="yes">
+    <Control Id="R" Type="PushButton" X="100" Y="80" Width="56" Height="17" Text="Retry" TabSkip="yes">
       <Publish Event="EndDialog" Value="ErrorRetry">1</Publish>
     </Control>
-    <Control Id="Y" Type="PushButton" X="318" Y="207" Width="56" Height="17" Text="Yes" TabSkip="yes">
+    <Control Id="Y" Type="PushButton" X="100" Y="80" Width="56" Height="17" Text="Yes" TabSkip="yes">
       <Publish Event="EndDialog" Value="ErrorYes">1</Publish>
     </Control>
   </Dialog>

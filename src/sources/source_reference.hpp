@@ -1,6 +1,8 @@
 #pragma once
 #include <obs.h>
 #include <cstring>
+#include <string>
+#include <vector>
 
 namespace glowbox {
 // The caller releases the acquired source. Unresolved selections remain saved.
@@ -8,8 +10,14 @@ inline obs_source_t *acquire_source_reference(const char *id) {
     return std::strncmp(id, "uuid:", 5) == 0 ? obs_get_source_by_uuid(id + 5) : obs_get_source_by_name(id);
 }
 inline bool source_matches_reference(obs_source_t *source, const char *id) {
-    return std::strncmp(id, "uuid:", 5) == 0 ? std::strcmp(id + 5, obs_source_get_uuid(source)) == 0
-                                             : std::strcmp(id, obs_source_get_name(source)) == 0;
+    if (!source || !id)
+        return false;
+    if (std::strncmp(id, "uuid:", 5) == 0) {
+        const char *uuid = obs_source_get_uuid(source);
+        return uuid && std::strcmp(id + 5, uuid) == 0;
+    }
+    const char *name = obs_source_get_name(source);
+    return name && std::strcmp(id, name) == 0;
 }
 inline bool source_has_reference_image(obs_source_t *source) {
     const char *id = obs_source_get_unversioned_id(source);
@@ -39,6 +47,37 @@ inline obs_source_t *effective_filter_target(obs_source_t *filter) {
             search.active_prior = candidate;
     }, &search);
     return search.reached ? search.active_prior : raw_target;
+}
+// List all enabled video filters sitting above `filter` on `parent` (in top-to-bottom draw order).
+// Do not call while holding parent's filter_mutex.
+inline std::vector<std::string> preceding_video_filter_names(obs_source_t *parent, obs_source_t *filter) {
+    std::vector<std::string> names;
+    if (!parent || !filter)
+        return names;
+    struct Search {
+        obs_source_t *filter;
+        bool reached = false;
+        std::vector<std::string> names = {};
+    } search{filter};
+    obs_source_enum_filters(parent, [](obs_source_t *, obs_source_t *candidate, void *data) {
+        auto &s = *static_cast<Search *>(data);
+        if (s.reached)
+            return;
+        if (candidate == s.filter) {
+            s.reached = true;
+            return;
+        }
+        if (obs_source_enabled(candidate) && (obs_source_get_output_flags(candidate) & OBS_SOURCE_VIDEO) != 0) {
+            const char *name = obs_source_get_name(candidate);
+            if (name && *name)
+                s.names.emplace_back(name);
+            else
+                s.names.emplace_back("filter");
+        }
+    }, &search);
+    if (!search.reached)
+        return {};
+    return search.names;
 }
 inline bool source_reference_is_safe(obs_source_t *source, obs_source_t *filter) {
     if (!source || obs_source_removed(source) || !source_has_reference_image(source)) return false;

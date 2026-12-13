@@ -36,23 +36,36 @@ void prepare_compositor_graphics(Compositor *compositor, gs_effect_t *borrowed_e
     char *shader_error = nullptr;
     compositor->owns_effect = borrowed_effect == nullptr;
     const uint64_t preparation_started_ns = os_gettime_ns();
-    blog(LOG_INFO, "[Glowbox] preparing compositor shader");
+    blog(borrowed_effect ? LOG_DEBUG : LOG_INFO, "[Glowbox] preparing compositor shader");
     if (borrowed_effect) {
         compositor->effect = borrowed_effect;
     } else {
         char *support_shader_source = effect_path ? os_quick_read_utf8_file(effect_path) : nullptr;
+        if (!effect_path || !support_shader_source || !*support_shader_source) {
+            blog(LOG_ERROR, "[Glowbox] compositor.effect is missing or unreadable at '%s'",
+                 effect_path ? effect_path : "null");
+        }
         const auto preparation_state = request_shader_preparation(
             support_shader_source ? std::string(support_shader_source) : std::string());
-        compositor->support_pending = preparation_state != ShaderPreparation::Unsupported;
-        if (compositor->support_pending)
+        if (preparation_state == ShaderPreparation::Failed) {
+            compositor->support_pending = false;
+            compositor->support_failed = true;
             compositor->effect = nullptr;
-        else
-            compositor->effect = load_compositor_effect_source(support_shader_source, &shader_error);
+        } else {
+            compositor->support_pending = preparation_state != ShaderPreparation::Unsupported;
+            if (compositor->support_pending)
+                compositor->effect = nullptr;
+            else {
+                compositor->effect = load_compositor_effect_source(support_shader_source, &shader_error);
+                if (!compositor->effect)
+                    compositor->support_failed = true;
+            }
+        }
         bfree(support_shader_source);
     }
     if (compositor->support_pending && shader_preparation_state() == ShaderPreparation::Ready)
         ensure_support_effect(compositor);
-    blog(LOG_INFO, "[Glowbox] compositor shader preparation attempt took %.1f ms",
+    blog(borrowed_effect ? LOG_DEBUG : LOG_INFO, "[Glowbox] compositor shader preparation attempt took %.1f ms",
          (os_gettime_ns() - preparation_started_ns) / 1000000.0);
     if (shader_error) {
         blog(LOG_ERROR, "[Glowbox] %s", shader_error);
@@ -110,10 +123,19 @@ void release_compositor_graphics(Compositor *compositor) {
 bool ensure_support_effect(Compositor *compositor) {
     if (compositor->effect)
         return true;
+    if (shader_preparation_state() == ShaderPreparation::Failed) {
+        compositor->support_pending = false;
+        compositor->support_failed = true;
+        return false;
+    }
     if (!compositor->support_pending || shader_preparation_state() != ShaderPreparation::Ready)
         return false;
     char *effect_path = obs_module_file("compositor.effect"), *shader_error = nullptr;
     compositor->effect = load_compositor_effect(effect_path, &shader_error);
+    if (!compositor->effect && !shader_error) {
+        blog(LOG_ERROR, "[Glowbox] compositor.effect is missing or unreadable at '%s'",
+             effect_path ? effect_path : "null");
+    }
     bfree(effect_path);
     if (shader_error) {
         blog(LOG_ERROR, "[Glowbox] support shader: %s", shader_error);

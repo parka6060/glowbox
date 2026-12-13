@@ -96,15 +96,31 @@ bool sample_reactive_light(Compositor *f, gs_texture_t *fallback) {
     const gs_color_space preferred[] = {GS_CS_SRGB};
     const uint32_t w = source ? obs_source_get_width(source) : 0;
     const uint32_t h = source ? obs_source_get_height(source) : 0;
-    bool valid = source_reference_is_safe(source, f->source) && w && h &&
-                 obs_source_get_color_space(source, 1, preferred) == GS_CS_SRGB;
+    const bool safe = source && source_reference_is_safe(source, f->source);
+    const bool sdr = source && obs_source_get_color_space(source, 1, preferred) == GS_CS_SRGB;
+    bool valid = safe && w && h && sdr;
+    if (source && (!safe || !sdr)) {
+        const char *ref_name = obs_source_get_name(source);
+        const char *reason = !safe ? "is recursive or unavailable" : "uses HDR or non-SDR color space";
+        const std::string sig = std::string(ref_name ? ref_name : "") + "|" + reason;
+        if (f->reactive_failure_signature != sig) {
+            auto *parent = f->source ? obs_filter_get_parent(f->source) : nullptr;
+            const char *scene_name = parent ? obs_source_get_name(parent) : nullptr;
+            blog(LOG_WARNING, "[Glowbox] Scene '%s': Reactive Lighting source '%s' %s, skipping reactive input",
+                 scene_name && *scene_name ? scene_name : "unknown",
+                 ref_name && *ref_name ? ref_name : "unknown", reason);
+            f->reactive_failure_signature = sig;
+        }
+    } else if (!source || valid) {
+        f->reactive_failure_signature.clear();
+    }
     if (valid) {
         gs_texrender_reset(f->reactive_capture);
         valid = gs_texrender_begin(f->reactive_capture, 128, 72);
         if (valid) {
             vec4 clear; vec4_zero(&clear); gs_clear(GS_CLEAR_COLOR, &clear, 0, 0);
             gs_ortho(0, (float)w, 0, (float)h, -100, 100);
-            gs_blend_state_push(); gs_blend_function(GS_BLEND_ONE, GS_BLEND_INVSRCALPHA);
+            gs_blend_state_push(); gs_blend_op(GS_BLEND_OP_ADD); gs_blend_function(GS_BLEND_ONE, GS_BLEND_INVSRCALPHA);
             f->sampling_reference = true;
             obs_source_video_render(source);
             f->sampling_reference = false;
@@ -178,6 +194,7 @@ bool copy_follow_brightness(Compositor *from, Compositor *to) {
     if (!to->follow_history[to->follow_index]) to->follow_history[to->follow_index] = gs_texrender_create(GS_RGBA16F, GS_ZS_NONE);
     if (!to->follow_history[to->follow_index]) return false;
     gs_blend_state_push();
+    gs_blend_op(GS_BLEND_OP_ADD);
     gs_blend_function(GS_BLEND_ONE, GS_BLEND_ZERO);
     const bool previous_srgb = gs_framebuffer_srgb_enabled();
     gs_enable_framebuffer_srgb(false);
@@ -200,6 +217,7 @@ void bind_reactive_controls(Compositor *f, gs_effect_t *effect, gs_texture_t *fa
     gs_effect_set_texture(p->bounded_mask, f->subject_texture ? f->subject_texture : fallback);
     gs_effect_set_texture(p->bounded_overrides, f->has_reactive_overrides ? gs_texrender_get_texture(f->protection_mask) : fallback);
     gs_effect_set_bool(p->bounded_has_overrides, f->has_reactive_overrides);
+    gs_effect_set_bool(p->bounded_split_overrides, f->has_reactive_overrides && !f->has_spill);
     gs_effect_set_float(p->bounded_spatial_amount, f->reactive_spatial_ready ? f->reactive_geometry.amount : 0);
     gs_effect_set_float(p->bounded_strength, f->reactive_strength);
     gs_effect_set_float(p->bounded_follow_amount, f->follow_ready ? f->follow_amount : 0);

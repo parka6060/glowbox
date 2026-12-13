@@ -16,6 +16,7 @@ uniform float3 spotlight_axis = {0.0,0.0,-1.0};
 uniform float spotlight_height = 1.1;
 uniform float spotlight_falloff = 0.0;
 uniform bool spotlight_source_overrides = false;
+uniform bool spotlight_has_blended = false;
 uniform texture2d spotlight_source_mask;
 uniform float spotlight_brightness = 0.35;
 uniform float spotlight_darkness = 6.0;
@@ -389,7 +390,8 @@ float3 ApplySpotlightCore(float3 linear_rgb, float2 uv, out float out_occlusion,
         + SpotlightFringe((edge_distance-radius)/feather, 1.0-disk);
     float light_footprint = max(pool.r,max(pool.g,pool.b));
     // Keep ambient illumination independent of the light blocked by the shadow.
-    float ambient = exp2(-spotlight_darkness);
+    float amount = saturate(spotlight_amount);
+    float ambient = exp2(-spotlight_darkness * amount);
     float occlusion = 0.0;
     float3 field = float3(0.0,1.0,1.0);
     if (spotlight_shadow > 0.0 && coverage < 0.999) {
@@ -432,8 +434,8 @@ float3 ApplySpotlightCore(float3 linear_rgb, float2 uv, out float out_occlusion,
     // the light there is no direct contribution to remove. Manual drop shadows
     // retain their independent image-darkening behavior.
     float falloff=lerp(SpotlightFalloff(uv,1.0),SpotlightFalloff(uv,plane),coverage);
-    float3 gain = ambient + (exp2(spotlight_brightness)-ambient)*pool*falloff;
-    float3 lit = lerp(linear_rgb, linear_rgb * gain, saturate(spotlight_amount*spotlight_surface));
+    float3 gain = ambient + (exp2(spotlight_brightness * amount)-ambient)*pool*falloff;
+    float3 lit = lerp(linear_rgb, linear_rgb * gain, saturate(spotlight_surface));
     float receive = SpotlightReceive(uv);
     out_occlusion = occlusion;
     out_ambient = ambient;
@@ -469,9 +471,10 @@ float3 ApplySpotlight(float3 linear_rgb, float2 uv) {
     if (shadow_source_color <= 0.0)
         return result;
     result = SourceShadowColor(result, occlusion*(1.0-shadow_follow));
+    float shadow_amount = saturate(spotlight_amount);
     float3 ambient_rgb = linear_rgb * ambient;
-    result += (SourceShadowColor(ambient_rgb, occlusion*shadow_follow*saturate(light_footprint*falloff)) - ambient_rgb) *
-              saturate(spotlight_amount*spotlight_surface) * receive;
+    result += (SourceShadowColor(ambient_rgb, occlusion*shadow_follow*saturate(light_footprint*falloff)*shadow_amount) - ambient_rgb) *
+              saturate(spotlight_surface) * receive;
     return result;
 }
 
@@ -551,9 +554,11 @@ technique LightRaysCapture { pass { vertex_shader=ShadowFieldVS(v);pixel_shader=
 float3 ApplyLightRays(float3 linear_rgb,float2 uv,float alpha) {
     if (rays_amount<=0.0 || alpha<=.00001) return linear_rgb;
     float receiving;
-    if (spotlight_source_overrides)
-        receiving=spotlight_source_mask.SampleLevel(spotlight_sampler,uv,0.0).b/max(alpha,.00001);
-    else receiving=1.0-SpotlightCoverage(uv)/max(alpha,.00001);
+    if (spotlight_source_overrides) {
+        float4 sm = spotlight_source_mask.SampleLevel(spotlight_sampler, uv, 0.0);
+        float extra = spotlight_has_blended ? max(alpha - sm.a, 0.0) : 0.0;
+        receiving = (sm.b + extra) / max(alpha, .00001);
+    } else receiving=1.0-SpotlightCoverage(uv)/max(alpha,.00001);
     receiving=AtmosphereReceive(receiving,uv,alpha,true);
     float beam=rays_field.SampleLevel(spotlight_sampler,uv,0.0).r;
     // Add haze once, after reactive exposure and screen finishing. No feedback

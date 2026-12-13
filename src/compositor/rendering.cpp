@@ -6,6 +6,7 @@
 #include "effects/leaf_canopy.hpp"
 #include "effects/atmosphere.hpp"
 #include "effects/perceptual_color.hpp"
+#include <util/platform.h>
 
 namespace glowbox {
 gs_eparam_t *shader_parameter(Compositor *f, const char *name) {
@@ -119,6 +120,7 @@ void bind_spotlight(Compositor *f, gs_effect_t *effect, gs_texture_t *fallback) 
     gs_effect_set_float(p->spotlight_height, 2.f*std::max(.01f,f->lighting.spotlight_size));
     gs_effect_set_float(p->spotlight_falloff, f->lighting.spotlight_falloff);
     gs_effect_set_bool(p->spotlight_source_overrides, f->has_spotlight_overrides && f->source_spotlight_mask);
+    gs_effect_set_bool(p->spotlight_has_blended, f->has_blended_items);
     gs_effect_set_texture(p->spotlight_source_mask, f->source_spotlight_mask
         ? gs_texrender_get_texture(f->source_spotlight_mask) : fallback);
     gs_effect_set_float(p->spotlight_softness, f->lighting.spotlight_softness);
@@ -196,6 +198,7 @@ bool copy_color_match_history(Compositor *from, Compositor *to) {
     auto *sample = from->color_sample ? gs_texrender_get_texture(from->color_sample) : nullptr;
     if (!sample || !to->effect || !to->color_sample) return true;
     gs_blend_state_push();
+    gs_blend_op(GS_BLEND_OP_ADD);
     gs_blend_function(GS_BLEND_ONE, GS_BLEND_ZERO);
     const bool previous_srgb = gs_framebuffer_srgb_enabled();
     gs_enable_framebuffer_srgb(false);
@@ -210,28 +213,46 @@ bool sample_color_reference(Compositor *f, gs_texture_t *fallback) {
     gs_texture_t *input = fallback;
     auto *reference = acquire_color_reference(f);
     // Receiving scene effects and supplying a reference image are independent choices.
-    if (source_reference_is_safe(reference, f->source)) {
+    if (reference) {
         const gs_color_space preferred[] = {GS_CS_SRGB};
         uint32_t w = obs_source_get_width(reference), h = obs_source_get_height(reference);
-        gs_texrender_reset(f->reference_render);
-        if (w && h && obs_source_get_color_space(reference, 1, preferred) == GS_CS_SRGB &&
-            gs_texrender_begin(f->reference_render, 112, 60)) {
-            vec4 clear;
-            vec4_zero(&clear);
-            gs_clear(GS_CLEAR_COLOR, &clear, 0, 0);
-            gs_ortho(0, (float)w, 0, (float)h, -100, 100);
-            gs_blend_state_push();
-            gs_blend_function(GS_BLEND_ONE, GS_BLEND_INVSRCALPHA);
-            f->sampling_reference = true;
-            obs_source_video_render(reference);
-            f->sampling_reference = false;
-            gs_blend_state_pop();
-            gs_texrender_end(f->reference_render);
-            input = gs_texrender_get_texture(f->reference_render);
+        const bool safe = source_reference_is_safe(reference, f->source);
+        const bool sdr = obs_source_get_color_space(reference, 1, preferred) == GS_CS_SRGB;
+        if (safe && w && h && sdr) {
+            f->reference_failure_signature.clear();
+            gs_texrender_reset(f->reference_render);
+            if (gs_texrender_begin(f->reference_render, 112, 60)) {
+                vec4 clear;
+                vec4_zero(&clear);
+                gs_clear(GS_CLEAR_COLOR, &clear, 0, 0);
+                gs_ortho(0, (float)w, 0, (float)h, -100, 100);
+                gs_blend_state_push();
+                gs_blend_op(GS_BLEND_OP_ADD);
+                gs_blend_function(GS_BLEND_ONE, GS_BLEND_INVSRCALPHA);
+                f->sampling_reference = true;
+                obs_source_video_render(reference);
+                f->sampling_reference = false;
+                gs_blend_state_pop();
+                gs_texrender_end(f->reference_render);
+                input = gs_texrender_get_texture(f->reference_render);
+            }
+        } else if (!safe || !sdr) {
+            const char *ref_name = obs_source_get_name(reference);
+            const char *reason = !safe ? "is recursive or unavailable" : "uses HDR or non-SDR color space";
+            const std::string sig = std::string(ref_name ? ref_name : "") + "|" + reason;
+            if (f->reference_failure_signature != sig) {
+                auto *parent = f->source ? obs_filter_get_parent(f->source) : nullptr;
+                const char *scene_name = parent ? obs_source_get_name(parent) : nullptr;
+                blog(LOG_WARNING, "[Glowbox] Scene '%s': Color Match reference '%s' %s, using Scene Background",
+                     scene_name && *scene_name ? scene_name : "unknown",
+                     ref_name && *ref_name ? ref_name : "unknown", reason);
+                f->reference_failure_signature = sig;
+            }
         }
-    }
-    if (reference)
         obs_source_release(reference);
+    } else {
+        f->reference_failure_signature.clear();
+    }
     bool history = gs_texrender_get_texture(f->color_sample) != nullptr;
     if (history)
         history =
@@ -257,16 +278,145 @@ bool compositor_neutral(const Compositor *f) {
         !scene_has_source_treatment(obs_scene_from_source(obs_filter_get_parent(f->source)));
 }
 
+static void sync_group_child_warning(Compositor *f,
+                                       const std::vector<std::pair<std::string, std::string>> &controls) {
+    std::vector<std::string> entries;
+    entries.reserve(controls.size());
+    for (const auto &pair : controls)
+        entries.push_back("'" + pair.second + "' inside '" + pair.first + "'");
+    std::sort(entries.begin(), entries.end());
+    entries.erase(std::unique(entries.begin(), entries.end()), entries.end());
+    std::string signature;
+    for (size_t i = 0; i < entries.size(); ++i) {
+        if (i)
+            signature += ", ";
+        signature += entries[i];
+    }
+    if (signature == f->group_child_controls_signature)
+        return;
+    f->group_child_controls_signature = signature;
+    if (!signature.empty()) {
+        auto *parent = f->source ? obs_filter_get_parent(f->source) : nullptr;
+        const char *scene_name = parent ? obs_source_get_name(parent) : nullptr;
+        blog(LOG_WARNING,
+             "[Glowbox] Scene '%s': Source Controls on item(s) inside OBS Group (%s) are ignored. Move Source Controls onto the Group source instead",
+             scene_name && *scene_name ? scene_name : "unknown", signature.c_str());
+    }
+}
+
+static std::string describe_pipeline_stage(const char *stage) {
+    if (!stage)
+        return "scene rendering failed";
+    if (!strcmp(stage, "sample_background_color"))
+        return "Background color sampling failed. Retrying automatically.";
+    if (!strcmp(stage, "sample_color_reference"))
+        return "Color reference sampling failed. Check the OBS log for details.";
+    if (!strcmp(stage, "sample_reactive_light"))
+        return "Reactive lighting analysis failed. Check the OBS log for details.";
+    if (!strcmp(stage, "base_texrender"))
+        return "Could not capture the base scene frame. Check the OBS log for details.";
+    if (!strcmp(stage, "prepare_exclusions"))
+        return "Source exclusion capture failed. Check the OBS log for details.";
+    if (!strcmp(stage, "prepare_source_reactive_mask"))
+        return "Reactive source mask capture failed. Check the OBS log for details.";
+    if (!strcmp(stage, "render_effect_pipeline"))
+        return "Glowbox lighting pipeline failed. Check the OBS log for details.";
+    if (!strcmp(stage, "draw_final_stages"))
+        return "Glowbox failed during final output stage. Check the OBS log for details.";
+    return "Glowbox failed during scene rendering. Check the OBS log for details.";
+}
+
+static bool lighting_values_equal(const LightingValues &a, const LightingValues &b) {
+    return a.canopy_coverage == b.canopy_coverage && a.canopy_curve == b.canopy_curve &&
+           a.canopy_forks == b.canopy_forks && a.canopy_clumping == b.canopy_clumping &&
+           a.canopy_leaf_size == b.canopy_leaf_size && a.canopy_seed == b.canopy_seed &&
+           a.canopy_scale == b.canopy_scale && a.canopy_rotation == b.canopy_rotation &&
+           a.lightwash_type == b.lightwash_type && a.lightwash_size == b.lightwash_size &&
+           a.lightwash_intensity == b.lightwash_intensity && a.lightwash_angle == b.lightwash_angle &&
+           a.lightwash_opacity == b.lightwash_opacity &&
+           a.lightwash_color.x == b.lightwash_color.x && a.lightwash_color.y == b.lightwash_color.y &&
+           a.lightwash_color.z == b.lightwash_color.z && a.lightwash_color.w == b.lightwash_color.w &&
+           a.spotlight_amount == b.spotlight_amount && a.spotlight_x == b.spotlight_x &&
+           a.spotlight_y == b.spotlight_y && a.spotlight_size == b.spotlight_size &&
+           a.spotlight_softness == b.spotlight_softness && a.spotlight_tilt == b.spotlight_tilt &&
+           a.spotlight_direction == b.spotlight_direction && a.spotlight_falloff == b.spotlight_falloff &&
+           a.spotlight_brightness == b.spotlight_brightness && a.spotlight_darkness == b.spotlight_darkness &&
+           a.spotlight_color.x == b.spotlight_color.x && a.spotlight_color.y == b.spotlight_color.y &&
+           a.spotlight_color.z == b.spotlight_color.z && a.spotlight_color.w == b.spotlight_color.w &&
+           a.spotlight_light_color.x == b.spotlight_light_color.x &&
+           a.spotlight_light_color.y == b.spotlight_light_color.y &&
+           a.spotlight_light_color.z == b.spotlight_light_color.z &&
+           a.spotlight_light_color.w == b.spotlight_light_color.w &&
+           a.rays_amount == b.rays_amount && a.rays_detail == b.rays_detail &&
+           a.spotlight_surface == b.spotlight_surface && a.leaf_time_offset == b.leaf_time_offset &&
+           a.ray_time_offset == b.ray_time_offset && a.light_type == b.light_type &&
+           a.ray_width == b.ray_width && a.ray_movement == b.ray_movement &&
+           a.leaf_shadow_variation == b.leaf_shadow_variation && a.leaf_bottom_fade == b.leaf_bottom_fade &&
+           a.leaf_softness == b.leaf_softness && a.leaf_depth == b.leaf_depth &&
+           a.leaf_speed == b.leaf_speed && a.leaf_sway == b.leaf_sway &&
+           a.leaf_shimmer == b.leaf_shimmer && a.leaf_variation == b.leaf_variation &&
+           a.leaf_shadow_level == b.leaf_shadow_level && a.leaf_edge_amount == b.leaf_edge_amount &&
+           a.leaf_shadow_color.x == b.leaf_shadow_color.x && a.leaf_shadow_color.y == b.leaf_shadow_color.y &&
+           a.leaf_shadow_color.z == b.leaf_shadow_color.z && a.leaf_shadow_color.w == b.leaf_shadow_color.w &&
+           a.leaf_tint.x == b.leaf_tint.x && a.leaf_tint.y == b.leaf_tint.y &&
+           a.leaf_tint.z == b.leaf_tint.z && a.leaf_tint.w == b.leaf_tint.w &&
+           a.light_pattern == b.light_pattern && a.pattern_size == b.pattern_size &&
+           a.pattern_amount == b.pattern_amount && a.motion_drift == b.motion_drift &&
+           a.motion_opposing == b.motion_opposing && a.motion_fading == b.motion_fading &&
+           a.light_coverage == b.light_coverage && a.light_opacity == b.light_opacity;
+}
+static bool scene_view_equal(const SceneView &a, const SceneView &b) {
+    return a.x == b.x && a.y == b.y;
+}
+
 // At most one scratch target. The last stage draws directly into OBS, earlier
 // stages ping-pong with final_capture. Disabled effects allocate/run no passes.
 static bool draw_final_stages(Compositor *f,gs_texture_t *original) {
-    const char *stages[4];int count=0;
+    const char *stages[5];int count=0;
     if(f->has_exclusions)stages[count++]="ExclusionComposite";
     if(f->bounded_reactive && f->reactive_ready && f->reactive_lighting_active)stages[count++]="FinalReactive";
     if(f->rays_ready && f->lighting.rays_amount>0)stages[count++]="FinalRays";
     if(atmosphere_has_protected(f))stages[count++]="ProtectedAtmosphere";
+    const bool post_protected = f->has_post_protected && f->post_protected_mirror;
+    if (post_protected)
+        stages[count++] = "PostProtected";
     auto *input=gs_texrender_get_texture(f->final_capture);
     for(int i=0;i<count;++i) {
+        if (!strcmp(stages[i], "PostProtected")) {
+            auto *&compose = (i % 2 == 0) ? f->final_scratch : f->final_capture;
+            if (!compose)
+                compose = gs_texrender_create(GS_RGBA, GS_ZS_NONE);
+            if (!compose)
+                return false;
+            gs_texrender_reset(compose);
+            if (!gs_texrender_begin(compose, f->width, f->height))
+                return false;
+            vec4 zero{};
+            gs_clear(GS_CLEAR_COLOR, &zero, 0, 0);
+            gs_ortho(0, (float)f->width, 0, (float)f->height, -100, 100);
+            gs_blend_state_push();
+            gs_blend_op(GS_BLEND_OP_ADD);
+            gs_blend_function(GS_BLEND_ONE, GS_BLEND_ZERO);
+            gs_effect_set_texture(shader_parameter(f, "image"), input);
+            while (gs_effect_loop(f->effect, "Copy"))
+                gs_draw_sprite(input, 0, f->width, f->height);
+            gs_blend_state_pop();
+            f->rendering_layers = true;
+            draw_compositor_scene(f, f->post_protected_mirror);
+            f->rendering_layers = false;
+            gs_texrender_end(compose);
+            if (f->scene_capture_failed)
+                return false;
+            auto *composed_tex = gs_texrender_get_texture(compose);
+            gs_blend_state_push();
+            gs_blend_op(GS_BLEND_OP_ADD);
+            gs_blend_function(GS_BLEND_ONE, GS_BLEND_INVSRCALPHA);
+            gs_effect_set_texture(shader_parameter(f, "image"), composed_tex);
+            while (gs_effect_loop(f->effect, "Copy"))
+                gs_draw_sprite(composed_tex, 0, f->width, f->height);
+            gs_blend_state_pop();
+            continue;
+        }
         const bool intermediate=i+1<count;
         auto *&target=(i%2==0)?f->final_scratch:f->final_capture;
         if(intermediate) {
@@ -275,7 +425,7 @@ static bool draw_final_stages(Compositor *f,gs_texture_t *original) {
             gs_texrender_reset(target);
             if(!gs_texrender_begin(target,f->width,f->height))return false;
             gs_ortho(0,(float)f->width,0,(float)f->height,-100,100);
-            gs_blend_state_push();gs_blend_function(GS_BLEND_ONE,GS_BLEND_ZERO);
+            gs_blend_state_push();gs_blend_op(GS_BLEND_OP_ADD);gs_blend_function(GS_BLEND_ONE,GS_BLEND_ZERO);
         }
         if (!strcmp(stages[i], "ProtectedAtmosphere")) {
             if (!draw_protected_atmosphere(f, input)) {
@@ -308,7 +458,7 @@ static bool draw_final_stages(Compositor *f,gs_texture_t *original) {
             input=gs_texrender_get_texture(target);
         }
     }
-    if(count<=1){gs_texrender_destroy(f->final_scratch);f->final_scratch=nullptr;}
+    if(count<=1 && !post_protected){gs_texrender_destroy(f->final_scratch);f->final_scratch=nullptr;}
     return true;
 }
 
@@ -319,12 +469,47 @@ void render_filter(void *data, gs_effect_t *) {
     auto *target = effective_filter_target(f->source);
     if (raw_target && target && parent && !f->effect && (f->support_pending || f->support_failed) && !f->sampling_reference && !f->rendering_layers) {
         if (!ensure_support_effect(f)) {
+            if (f->support_failed)
+                set_runtime_status(f, "Glowbox Compositor shader failed to load. Check the OBS log for details.");
+            else if (f->support_pending)
+                set_runtime_status(f, "Preparing Glowbox shaders...");
             obs_source_skip_video_filter(f->source);
             if (!f->scene_capture_callback) draw_shader_preparation(obs_source_get_base_width(target), obs_source_get_base_height(target), f->support_failed);
             return;
         }
     }
-    if (!raw_target || !target || !parent || source_protection(parent) != SourceProtection::None || !f->effect || f->sampling_reference || f->rendering_layers) {
+    if (!raw_target || !target || !parent || f->sampling_reference || f->rendering_layers) {
+        obs_source_skip_video_filter(f->source);
+        return;
+    }
+    if (source_protection(parent) != SourceProtection::None) {
+        if (!f->scene_excluded_logged) {
+            const char *scene_name = obs_source_get_name(parent);
+            blog(LOG_INFO, "[Glowbox] Scene '%s' is excluded from Glowbox Compositor via Source Controls",
+                 scene_name && *scene_name ? scene_name : "unknown");
+            f->scene_excluded_logged = true;
+        }
+        f->hdr_failure_logged = false;
+        f->composition_failure_signature.clear();
+        f->pipeline_failure_stage.clear();
+        f->final_capture_failure_stage.clear();
+        f->mask_failure_signature.clear();
+        f->reactive_failure_signature.clear();
+        f->reference_failure_signature.clear();
+        f->mask_failure_logged = false;
+        f->sample_failure_logged = false;
+        if (f->mirror)
+            clear_mirror(f);
+        f->layered = false;
+        f->processed = false;
+        set_runtime_status(f, "This scene is excluded from Glowbox via Source Controls.");
+        obs_source_skip_video_filter(f->source);
+        return;
+    }
+    f->scene_excluded_logged = false;
+    if (!f->effect) {
+        if (f->support_failed || shader_preparation_state() == ShaderPreparation::Failed)
+            set_runtime_status(f, "Glowbox Compositor shader failed to load. Check the OBS log for details.");
         obs_source_skip_video_filter(f->source);
         return;
     }
@@ -332,7 +517,10 @@ void render_filter(void *data, gs_effect_t *) {
     if (f->reactive_capture && !reactive_requested(f))
         release_reactive_buffers(f);
     // A scene transform or Light property can change without updating this filter.
-    if (!f->scene_capture_callback && (f->lighting.spotlight_amount>0 || scene_view_active(f->view))) f->processed=false;
+    if (!f->scene_capture_callback && (f->lighting.spotlight_amount > 0 || scene_view_active(f->view)) &&
+        (!f->has_rendered_this_tick || !lighting_values_equal(f->lighting, f->last_rendered_lighting) ||
+         !scene_view_equal(f->view, f->last_rendered_view)))
+        f->processed = false;
     if (!f->scene_capture_callback && compositor_neutral(f)) {
         // Only a top-level neutral bypass may retire the private layers. Nested
         // sampling/render callbacks above must keep the active mirror intact.
@@ -353,14 +541,58 @@ void render_filter(void *data, gs_effect_t *) {
         gs_texrender_destroy(f->rays_field);f->rays_field=nullptr;f->rays_ready=false;
         f->layered = false;
         f->processed = false;
+        f->hdr_failure_logged = false;
+        f->composition_failure_signature.clear();
+        f->pipeline_failure_stage.clear();
+        f->final_capture_failure_stage.clear();
+        f->mask_failure_signature.clear();
+        f->reactive_failure_signature.clear();
+        f->reference_failure_signature.clear();
+        f->mask_failure_logged = false;
+        f->sample_failure_logged = false;
+        f->scene_excluded_logged = false;
+        f->native_init_failure_logged = false;
+        f->group_child_controls_signature.clear();
+        if (!f->pending_atmosphere_handoffs.empty()) {
+            const uint64_t now_ns = os_gettime_ns();
+            for (auto it = f->pending_atmosphere_handoffs.begin();
+                 it != f->pending_atmosphere_handoffs.end();) {
+                if (now_ns - it->second.created_ns > 500000000ULL)
+                    it = f->pending_atmosphere_handoffs.erase(it);
+                else
+                    ++it;
+            }
+        }
+        if (!f->sampling_reference && !f->rendering_layers)
+            set_runtime_status(f, {});
         obs_source_skip_video_filter(f->source);
         return;
     }
     const gs_color_space preferred[] = {GS_CS_SRGB};
     if (obs_source_get_color_space(target, 1, preferred) != GS_CS_SRGB) {
+        if (!f->hdr_failure_logged) {
+            const char *scene_name = obs_source_get_name(parent);
+            blog(LOG_WARNING, "[Glowbox] Scene '%s' uses HDR or non-SDR color space, Glowbox Compositor skipped",
+                 scene_name && *scene_name ? scene_name : "unknown");
+            f->hdr_failure_logged = true;
+        }
+        f->composition_failure_signature.clear();
+        f->pipeline_failure_stage.clear();
+        f->final_capture_failure_stage.clear();
+        f->mask_failure_signature.clear();
+        f->reactive_failure_signature.clear();
+        f->reference_failure_signature.clear();
+        f->mask_failure_logged = false;
+        f->sample_failure_logged = false;
+        if (f->mirror)
+            clear_mirror(f);
+        f->layered = false;
+        f->processed = false;
+        set_runtime_status(f, "Glowbox currently supports SDR scenes only.");
         obs_source_skip_video_filter(f->source);
         return;
     }
+    f->hdr_failure_logged = false;
     uint32_t w = obs_source_get_base_width(target), h = obs_source_get_base_height(target);
     if (!w || !h) {
         obs_source_skip_video_filter(f->source);
@@ -372,19 +604,25 @@ void render_filter(void *data, gs_effect_t *) {
     f->height = h;
     f->native_active = prepare_native_renderer(f);
     if (!f->native_active) {
+        set_runtime_status(f, "Glowbox renderer failed to initialize. Check the OBS log for details.");
         obs_source_skip_video_filter(f->source);
         return;
     }
     gs_blend_state_push();
     bool previous_srgb = gs_framebuffer_srgb_enabled();
     gs_enable_framebuffer_srgb(false);
+    gs_blend_op(GS_BLEND_OP_ADD);
     gs_blend_function(GS_BLEND_ONE, GS_BLEND_ZERO);
     bool success = true;
+    bool capture_requested = false;
+    bool composition_degraded = false;
+    const bool ran_composition = !f->processed;
     if (!f->processed) {
         reset_atmosphere(f);
         if(++f->composition_epoch==0)++f->composition_epoch;
         auto *scene = obs_scene_from_source(parent);
-        const auto features=scene_features(scene);
+        const auto features = scene_features(scene, f->move_policy_overrides.empty() ? nullptr : &f->move_policy_overrides);
+        sync_group_child_warning(f, features.group_child_controls);
         const auto particles = atmosphere_features(scene, f->lighting);
         const bool morph_active = f->atmosphere_morph &&
                                   f->atmosphere_morph->settings.count > 0 &&
@@ -403,27 +641,108 @@ void render_filter(void *data, gs_effect_t *) {
         f->composition_failure = target != parent ? "another active filter precedes composition" : nullptr;
         f->composition_failure_item_id = 0;
         f->composition_failure_blend_mode = 0;
+        f->composition_issues.clear();
         if (!dust_active) destroy_atmosphere(f);
         const bool composition_required = dust_active || scene_view_active(f->view) || f->has_exclusions ||
                                           f->has_screen_overrides || f->has_spotlight_overrides || features.treatment;
-        const bool capture_requested = composition_required || f->scene_capture_callback ||
-                                       f->wants_layers || reactive_requested(f) || dust_active;
-        f->layered = capture_requested && target == parent && sync_mirror(f, scene);
-        if (composition_required && !f->layered) {
-            if (!f->exclusion_failure_logged) {
-                blog(LOG_WARNING, "[Glowbox] scene composition unavailable: %s, showing the original scene",
-                     f->composition_failure ? f->composition_failure : "composition could not start");
-                if (f->composition_failure_item_id) {
-                    auto *item = obs_scene_find_sceneitem_by_id(scene, f->composition_failure_item_id);
-                    blog(LOG_WARNING, "[Glowbox] scene item '%s' (id %lld), blend mode %d",
-                         item ? obs_source_get_name(obs_sceneitem_get_source(item)) : "unavailable",
-                         (long long)f->composition_failure_item_id, f->composition_failure_blend_mode);
+        capture_requested = composition_required || f->scene_capture_callback ||
+                            f->wants_layers || reactive_requested(f) || dust_active;
+        f->layered = capture_requested && target == parent && sync_mirror(f, scene, &features, dust_active);
+        if (f->scene_capture_callback && capture_requested && !f->layered) {
+            success = false;
+            f->scene_capture_failed = true;
+        }
+        if ((composition_required || (capture_requested && !f->scene_capture_callback)) && !f->layered) {
+            const char *scene_name = obs_source_get_name(parent);
+            std::string status_summary;
+            std::string failure_signature;
+            if (target != parent) {
+                std::vector<std::string> blockers = preceding_video_filter_names(parent, f->source);
+                std::string joined;
+                for (size_t i = 0; i < blockers.size(); ++i) {
+                    if (i)
+                        joined += ", ";
+                    joined += blockers[i];
+                }
+                failure_signature = std::string(composition_required ? "filter_full:" : "filter_layer:") + joined;
+                if (f->composition_failure_signature != failure_signature) {
+                    blog(LOG_WARNING,
+                         "[Glowbox] Scene '%s' %s unavailable: active filter(s) above Glowbox (%s)%s",
+                         scene_name && *scene_name ? scene_name : "unknown",
+                         composition_required ? "composition" : "layered Subject lighting",
+                         joined.empty() ? "unknown" : joined.c_str(),
+                         composition_required ? ", showing original scene" : ", layer effects skipped");
+                }
+                status_summary = joined.empty()
+                    ? (composition_required
+                           ? "Move Glowbox above active filters to enable scene composition."
+                           : "Move Glowbox above active filters to enable Subject and layered effects.")
+                    : "Move Glowbox above active filters (" + joined + ") to enable " +
+                          (composition_required ? "scene composition." : "Subject and layered effects.");
+            } else {
+                std::string items_summary;
+                failure_signature = std::string(composition_required ? "plan_full:" : "plan_layer:") +
+                                    (f->composition_failure ? f->composition_failure : "none");
+                for (size_t i = 0; i < f->composition_issues.size(); ++i) {
+                    const auto &issue = f->composition_issues[i];
+                    const char *mode = blend_mode_name(static_cast<obs_blending_type>(issue.blend_mode));
+                    failure_signature += "|" + std::to_string(issue.item_id) + ":" +
+                                         std::to_string(issue.blend_mode) + ":" + issue.detail;
+                    if (i < 3) {
+                        if (i)
+                            items_summary += ", ";
+                        items_summary += issue.item_name + " (" + mode + ")";
+                    }
+                }
+                if (f->composition_issues.size() > 3)
+                    items_summary += ", +" + std::to_string(f->composition_issues.size() - 3) + " more";
+                const bool should_log = f->composition_failure_signature != failure_signature;
+                if (should_log) {
+                    for (const auto &issue : f->composition_issues) {
+                        const char *mode = blend_mode_name(static_cast<obs_blending_type>(issue.blend_mode));
+                        blog(LOG_WARNING,
+                             "[Glowbox] Scene '%s' composition item '%s' (id %lld, blend %s): %s",
+                             scene_name && *scene_name ? scene_name : "unknown",
+                             issue.item_name.c_str(), (long long)issue.item_id, mode,
+                             issue.detail.empty() ? "incompatible arrangement" : issue.detail.c_str());
+                    }
+                    blog(LOG_WARNING, "[Glowbox] Scene '%s' %s unavailable: %s%s",
+                         scene_name && *scene_name ? scene_name : "unknown",
+                         composition_required ? "composition" : "layered Subject lighting",
+                         f->composition_failure ? f->composition_failure : "composition could not start",
+                         composition_required ? ", showing original scene" : ", layer effects skipped");
+                    if (f->composition_issues.empty() && f->composition_failure_item_id) {
+                        auto *item = obs_scene_find_sceneitem_by_id(scene, f->composition_failure_item_id);
+                        auto *item_src = item ? obs_sceneitem_get_source(item) : nullptr;
+                        const char *item_name = item_src ? obs_source_get_name(item_src) : nullptr;
+                        blog(LOG_WARNING, "[Glowbox] Scene '%s' item '%s' (id %lld), blend mode %s",
+                             scene_name && *scene_name ? scene_name : "unknown",
+                             item_name && *item_name ? item_name : "unavailable",
+                             (long long)f->composition_failure_item_id,
+                             blend_mode_name(static_cast<obs_blending_type>(f->composition_failure_blend_mode)));
+                    }
+                }
+                if (composition_required) {
+                    status_summary = items_summary.empty()
+                        ? std::string("Scene composition unavailable: ") +
+                              (f->composition_failure ? f->composition_failure : "composition could not start") + "."
+                        : "Scene composition disabled by incompatible blend items: " + items_summary + ".";
+                } else {
+                    status_summary = items_summary.empty()
+                        ? std::string("Subject and layered effects unavailable: ") +
+                              (f->composition_failure ? f->composition_failure : "composition could not start") + "."
+                        : "Subject and layered effects disabled by incompatible blend items: " + items_summary + ".";
                 }
             }
-            f->exclusion_failure_logged = true;
-            success = false;
-        } else
-            f->exclusion_failure_logged = false;
+            set_runtime_status(f, status_summary);
+            f->composition_failure_signature = failure_signature;
+            if (composition_required)
+                success = false;
+            else
+                composition_degraded = true;
+        } else if (f->layered) {
+            f->composition_failure_signature.clear();
+        }
         if (!f->layered && f->mirror)
             clear_mirror(f);
         if(!f->scene_capture_callback)update_rim_direction(f,f->layered?scene:nullptr);
@@ -431,21 +750,32 @@ void render_filter(void *data, gs_effect_t *) {
             std::any_of(f->items.begin(), f->items.end(), [](const MirrorItem &item) {
                 return item.view->treatment.color_match > 0 || item.view->treatment.match_override > 0;
             });
+        const char *failed_stage = nullptr;
         if (f->layered && needs_match &&
             (f->color_sample_elapsed >= .1f || !gs_texrender_get_texture(f->color_sample))) {
             success = sample_background_color(f);
-            if (!success && !f->sample_failure_logged)
-                blog(LOG_WARNING, "[Glowbox] background color sampling failed, showing source and retrying next frame");
-            f->sample_failure_logged = !success;
+            if (success && f->sample_failure_logged) {
+                f->sample_failure_logged = false;
+                f->pipeline_failure_stage.clear();
+                set_runtime_status(f, {});
+            } else if (!success) {
+                failed_stage = "sample_background_color";
+            }
         }
         const bool source_reactive = f->layered && std::any_of(f->items.begin(), f->items.end(),
             [](const MirrorItem &item) { return item.view->treatment.reactive > 0; });
         if (success && source_reactive) {
             configure_layers(f, false);
             success = sample_reactive_light(f, gs_texrender_get_texture(f->base));
+            if (!success)
+                failed_stage = "sample_reactive_light";
         }
         gs_texrender_reset(f->base);
         success = success && gs_texrender_begin(f->base, w, h);
+        if (!success && !failed_stage)
+            failed_stage = "base_texrender";
+        const bool had_mask_failure = f->mask_failure_logged;
+        const std::string prev_mask_signature = f->mask_failure_signature;
         if (success) {
             vec4 clear;
             vec4_zero(&clear);
@@ -465,17 +795,57 @@ void render_filter(void *data, gs_effect_t *) {
             gs_texrender_end(f->base);
             auto *original = gs_texrender_get_texture(f->base);
             if (success && !f->layered && f->color_match_strength > 0 &&
-                (f->color_sample_elapsed >= .1f || !gs_texrender_get_texture(f->color_sample)))
+                (f->color_sample_elapsed >= .1f || !gs_texrender_get_texture(f->color_sample))) {
                 success = sample_color_reference(f, original);
-            if (success && f->has_exclusions)
+                if (!success)
+                    failed_stage = "sample_color_reference";
+            }
+            if (success && f->has_exclusions) {
                 success = prepare_exclusions(f);
-            if (success) success = prepare_source_reactive_mask(f);
-            if (success && !source_reactive)
+                if (!success)
+                    failed_stage = "prepare_exclusions";
+            }
+            if (success) {
+                success = prepare_source_reactive_mask(f);
+                if (!success)
+                    failed_stage = "prepare_source_reactive_mask";
+            }
+            if (success && !source_reactive) {
                 success = sample_reactive_light(f, original);
-            if (success)
+                if (!success)
+                    failed_stage = "sample_reactive_light";
+            }
+            if (success) {
                 success = render_effect_pipeline(f, f->has_exclusions
                                                   ? gs_texrender_get_texture(f->exclusion_input) : original);
+                if (!success)
+                    failed_stage = "render_effect_pipeline";
+            }
             f->processed = success;
+        }
+        const bool mask_failure_reported_this_frame =
+            !success && f->mask_failure_logged &&
+            (!had_mask_failure || f->mask_failure_signature != prev_mask_signature ||
+             (failed_stage && strcmp(failed_stage, "render_effect_pipeline") == 0));
+        if (!success && failed_stage) {
+            const bool is_sample = strcmp(failed_stage, "sample_background_color") == 0;
+            if (is_sample) {
+                if (!f->sample_failure_logged) {
+                    const char *scene_name = obs_source_get_name(parent);
+                    blog(LOG_WARNING,
+                         "[Glowbox] Scene '%s' background color sampling failed (%u x %u), showing source and retrying next frame",
+                         scene_name && *scene_name ? scene_name : "unknown", w, h);
+                    f->sample_failure_logged = true;
+                }
+                set_runtime_status(f, "Background color sampling failed. Retrying automatically.");
+            } else if (!mask_failure_reported_this_frame && f->pipeline_failure_stage != failed_stage) {
+                const char *scene_name = obs_source_get_name(parent);
+                blog(LOG_WARNING, "[Glowbox] Scene '%s' composition stage '%s' failed (%u x %u)",
+                     scene_name && *scene_name ? scene_name : "unknown", failed_stage, w, h);
+                f->pipeline_failure_stage = failed_stage;
+                if (!composition_degraded)
+                    set_runtime_status(f, describe_pipeline_stage(failed_stage));
+            }
         }
     }
     gs_blend_state_pop();
@@ -483,23 +853,37 @@ void render_filter(void *data, gs_effect_t *) {
         auto *original = gs_texrender_get_texture(f->base);
         auto *processed_input = f->has_exclusions ? gs_texrender_get_texture(f->exclusion_input) : original;
         const bool staged=atmosphere_has_protected(f) || f->has_exclusions || (f->bounded_reactive && f->reactive_ready && f->reactive_lighting_active) ||
-                          (f->rays_ready && f->lighting.rays_amount>0);
+                          (f->rays_ready && f->lighting.rays_amount>0) || (f->has_post_protected && f->post_protected_mirror);
         if(!staged) {
             gs_texrender_destroy(f->final_capture);f->final_capture=nullptr;
             gs_texrender_destroy(f->final_scratch);f->final_scratch=nullptr;
+            f->final_capture_failure_stage.clear();
         }
+        const char *final_stage_failed = nullptr;
         if (staged) {
             if (!f->final_capture)
                 f->final_capture = gs_texrender_create(GS_RGBA, GS_ZS_NONE);
-            success = f->final_capture != nullptr;
-            if (success) {
+            if (!f->final_capture) {
+                success = false;
+                final_stage_failed = "final_capture_create";
+            } else {
                 gs_texrender_reset(f->final_capture);
                 success = gs_texrender_begin(f->final_capture, w, h);
+                if (!success)
+                    final_stage_failed = "final_capture_begin";
             }
             if (success) {
                 gs_ortho(0, (float)w, 0, (float)h, -100, 100);
                 gs_blend_state_push();
+                gs_blend_op(GS_BLEND_OP_ADD);
                 gs_blend_function(GS_BLEND_ONE, GS_BLEND_ZERO);
+            } else if (final_stage_failed && f->final_capture_failure_stage != final_stage_failed) {
+                const char *scene_name = obs_source_get_name(parent);
+                blog(LOG_WARNING, "[Glowbox] Scene '%s' stage '%s' failed (%u x %u), showing original scene",
+                     scene_name && *scene_name ? scene_name : "unknown", final_stage_failed, w, h);
+                f->final_capture_failure_stage = final_stage_failed;
+                if (!composition_degraded)
+                    set_runtime_status(f, "Glowbox could not allocate final output target. Check the OBS log for details.");
             }
         }
         if (success && f->native_active) {
@@ -509,18 +893,45 @@ void render_filter(void *data, gs_effect_t *) {
             gs_blend_state_pop();
             gs_texrender_end(f->final_capture);
             success = draw_final_stages(f, original);
+            if (!success && f->pipeline_failure_stage != "draw_final_stages") {
+                const char *scene_name = obs_source_get_name(parent);
+                blog(LOG_WARNING, "[Glowbox] Scene '%s' stage 'draw_final_stages' failed (%u x %u)",
+                     scene_name && *scene_name ? scene_name : "unknown", w, h);
+                f->pipeline_failure_stage = "draw_final_stages";
+                if (!composition_degraded)
+                    set_runtime_status(f, describe_pipeline_stage("draw_final_stages"));
+            }
         }
     }
     gs_enable_framebuffer_srgb(previous_srgb);
     if (!success) {
         f->processed = false;
         obs_source_skip_video_filter(f->source);
+    } else if (!f->sampling_reference && !f->rendering_layers && !f->scene_capture_callback && ran_composition) {
+        f->last_rendered_lighting = f->lighting;
+        f->last_rendered_view = f->view;
+        f->has_rendered_this_tick = true;
+        f->pipeline_failure_stage.clear();
+        f->final_capture_failure_stage.clear();
+        f->mask_failure_logged = false;
+        f->mask_failure_signature.clear();
+        f->sample_failure_logged = false;
+        if (!composition_degraded)
+            f->composition_failure_signature.clear();
+        f->pending_atmosphere_handoffs.clear();
+        if (atmosphere_has_failure(f)) {
+            if (!composition_degraded)
+                set_runtime_status(f, "Atmosphere rendering failed. Check the OBS log for details.");
+        } else if (!composition_degraded) {
+            set_runtime_status(f, {});
+        }
     }
 }
 
 void tick_filter(void *data, float seconds) {
     auto *f = (Compositor *)data;
     f->processed = false;
+    f->has_rendered_this_tick = false;
     // empty or hidden scenes may never render, so release neutral mirrors on tick
     // to stop their references from keeping removed sources alive
     if (f->mirror && !f->scene_capture_callback && !f->sampling_reference && !f->rendering_layers &&
@@ -532,9 +943,28 @@ void tick_filter(void *data, float seconds) {
         gs_texrender_destroy(f->rays_field);f->rays_field=nullptr;f->rays_ready=false;
         f->layered = false;
         obs_leave_graphics();
+        set_runtime_status(f, {});
     }
     f->reactive_elapsed = std::min(.1f, f->reactive_elapsed + seconds);
     f->color_sample_elapsed = std::min(.1f, f->color_sample_elapsed + seconds);
+    if (f->property_views.load(std::memory_order_relaxed) > 0 &&
+        !f->subject_picker_open.load(std::memory_order_relaxed) &&
+        f->runtime_status_dirty.load(std::memory_order_acquire)) {
+        ++f->runtime_status_pending_ticks;
+        if (f->runtime_status_pending_ticks >= 2) {
+            const uint64_t now_ns = os_gettime_ns();
+            const uint64_t edit_ns = f->last_settings_edit_ns.load(std::memory_order_relaxed);
+            if ((now_ns - f->last_ui_refresh_ns) >= 1000000000ULL &&
+                (edit_ns == 0 || (now_ns - edit_ns) >= 750000000ULL)) {
+                f->runtime_status_pending_ticks = 0;
+                f->last_ui_refresh_ns = now_ns;
+                acknowledge_runtime_status(f);
+                obs_source_update_properties(f->source);
+            }
+        }
+    } else {
+        f->runtime_status_pending_ticks = 0;
+    }
 }
 
 }

@@ -38,5 +38,6 @@ struct ParticleEmitter {
     void place(const ParticleAreaRegion &area, const SubjectAvoidBoxes &subjects, float plane, bool replay = false);
     void tick(double seconds, bool waiting_for_art);
     void set_subject_plane(float plane);
+    void adopt_emitter_state(const ParticleEmitter &source);
 };
 }

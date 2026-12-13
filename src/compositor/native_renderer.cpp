@@ -157,20 +157,27 @@ bool prepare_native_renderer(Compositor *filter) {
     char *errors = nullptr;
     std::string effect_source = native_renderer_shader_source();
     renderer->shader = native_shader.lock();
+    const bool reused_shader = renderer->shader != nullptr;
     if (!renderer->shader) {
         const uint64_t shader_started = os_gettime_ns();
         renderer->shader = std::shared_ptr<gs_effect_t>(
             gs_effect_create(effect_source.c_str(), nullptr, &errors), gs_effect_destroy);
-        blog(LOG_INFO, "[Glowbox] native renderer shader prepared in %.1f ms",
-             (os_gettime_ns() - shader_started) / 1000000.0);
+        if (renderer->shader) {
+            blog(LOG_INFO, "[Glowbox] native renderer shader prepared in %.1f ms",
+                 (os_gettime_ns() - shader_started) / 1000000.0);
+        }
     }
     renderer->effect = renderer->shader.get();
     if (errors) {
-        blog(LOG_WARNING, "[Glowbox native] %s", errors);
+        if (!filter->native_init_failure_logged)
+            blog(LOG_WARNING, "[Glowbox native] %s", errors);
         bfree(errors);
     }
     if (!renderer->effect) {
-        blog(LOG_WARNING, "[Glowbox native] renderer shader initialization failed");
+        if (!filter->native_init_failure_logged) {
+            blog(LOG_WARNING, "[Glowbox native] renderer shader initialization failed");
+            filter->native_init_failure_logged = true;
+        }
         return false;
     }
     int revision = 0;
@@ -191,13 +198,20 @@ bool prepare_native_renderer(Compositor *filter) {
     if (revision == 0 && effect_source.find("uniform int gb_renderer_revision = 19;") != std::string::npos)
         revision = 19;
     if (revision != 19) {
-        blog(LOG_WARNING, "[Glowbox native] unsupported shader revision %d",
-             revision);
+        if (!filter->native_init_failure_logged) {
+            blog(LOG_WARNING, "[Glowbox native] unsupported shader revision %d", revision);
+            filter->native_init_failure_logged = true;
+        }
         return false;
     }
-    for (const char *technique : {"SceneLight", "SceneLeaves", "LightExtract", "MonitorExtract", "HighlightExtract", "Downsample", "FieldFirstDown", "FieldReconstruct", "FieldMix", "WashSpread", "Finish"}) {
+    for (const char *technique : {"SceneLight", "SceneLeaves", "LightExtractSceneLight", "LightExtractSceneLeaves",
+                                  "LightExtract", "MonitorExtract", "HighlightExtract", "Downsample",
+                                  "FieldFirstDown", "FieldReconstruct", "FieldMix", "WashSpread", "DirectFinish", "Finish"}) {
         if (!gs_effect_get_technique(renderer->effect, technique)) {
-            blog(LOG_WARNING, "[Glowbox native] missing technique: %s", technique);
+            if (!filter->native_init_failure_logged) {
+                blog(LOG_WARNING, "[Glowbox native] missing technique: %s", technique);
+                filter->native_init_failure_logged = true;
+            }
             return false;
         }
     }
@@ -208,7 +222,8 @@ bool prepare_native_renderer(Compositor *filter) {
         if (handle)
             gs_effect_get_param_info(handle, &info);
         if (!handle || info.type != expected) {
-            blog(LOG_WARNING, "[Glowbox native] missing or incompatible parameter: %s", name);
+            if (!filter->native_init_failure_logged)
+                blog(LOG_WARNING, "[Glowbox native] missing or incompatible parameter: %s", name);
             valid_parameters = false;
         }
     };
@@ -277,13 +292,16 @@ bool prepare_native_renderer(Compositor *filter) {
     require(parameters.reactive_signal, "gb_reactive_signal", GS_SHADER_PARAM_TEXTURE);
     require(parameters.reactive_spatial, "gb_reactive_spatial", GS_SHADER_PARAM_TEXTURE);
     require(parameters.reactive_spatial_amount, "gb_reactive_spatial_amount", GS_SHADER_PARAM_FLOAT);
-    if (!valid_parameters)
+    if (!valid_parameters) {
+        filter->native_init_failure_logged = true;
         return false;
+    }
     renderer->ready = true;
     native_shader = renderer->shader;
     filter->native = candidate.release();
     filter->renderer_retry_after_ns = 0;
-    blog(LOG_INFO, "[Glowbox native] renderer initialized");
+    filter->native_init_failure_logged = false;
+    blog(reused_shader ? LOG_DEBUG : LOG_INFO, "[Glowbox native] renderer initialized");
     return true;
 }
 
@@ -454,12 +472,25 @@ static bool native_pass(Compositor *filter, gs_texrender_t *&target, gs_texture_
                         gs_texture_t *input, uint32_t width, uint32_t height, const char *technique,
                         float blur_x = 0, float blur_y = 0) {
     if (!target) target=gs_texrender_create(GS_RGBA16F,GS_ZS_NONE);
-    if (!target) return false;
+    if (!target) {
+        if (!filter->native->runtime_failure_logged) {
+            auto *parent = filter->source ? obs_filter_get_parent(filter->source) : nullptr;
+            const char *scene_name = parent ? obs_source_get_name(parent) : nullptr;
+            blog(LOG_WARNING,
+                 "[Glowbox native] Scene '%s': allocation failed in %s (%u x %u), showing source and retrying next frame",
+                 scene_name && *scene_name ? scene_name : "unknown", technique, width, height);
+            filter->native->runtime_failure_logged = true;
+        }
+        return false;
+    }
     gs_texrender_reset(target);
     if (!gs_texrender_begin(target, width, height)) {
         if (!filter->native->runtime_failure_logged) {
+            auto *parent = filter->source ? obs_filter_get_parent(filter->source) : nullptr;
+            const char *scene_name = parent ? obs_source_get_name(parent) : nullptr;
             blog(LOG_WARNING,
-                 "[Glowbox native] runtime failure in %s; showing source and retrying next frame", technique);
+                 "[Glowbox native] Scene '%s': runtime failure in %s (%u x %u), showing source and retrying next frame",
+                 scene_name && *scene_name ? scene_name : "unknown", technique, width, height);
             filter->native->runtime_failure_logged = true;
         }
         return false;

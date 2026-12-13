@@ -203,6 +203,7 @@ struct Generator {
 struct CanopyJob {
     Key config;
     std::atomic<bool> ready{false};
+    std::atomic<bool> failed{false};
     Mesh mesh;
 };
 namespace {
@@ -229,7 +230,7 @@ struct Jobs {
     std::shared_ptr<CanopyJob> request(Key k) {
         std::lock_guard<std::mutex> lock(mutex);
         for (auto &job : cache)
-            if (job->config == k)
+            if (job->config == k && !job->failed.load(std::memory_order_acquire))
                 return job;
         if (stopping)
             return {};
@@ -260,6 +261,7 @@ struct Jobs {
                         job->mesh = Generator{}.run(job->config);
                     } catch (...) {
                         job->mesh = {};
+                        job->failed.store(true, std::memory_order_release);
                     }
                     job->ready.store(true, std::memory_order_release);
                 }
@@ -318,14 +320,14 @@ vec4 canopy_window(const Compositor *f) {
 }
 } // namespace
 struct LeafCanopy {
-    std::shared_ptr<CanopyJob> requested, current;
+    std::shared_ptr<CanopyJob> requested, current, failed_job;
     gs_vertbuffer_t *mesh = nullptr;
     gs_indexbuffer_t *indices = nullptr;
     gs_texrender_t *mips[8] = {}, *fine = nullptr, *wide = nullptr;
     vec4 window = {0, 0, 1, 1}, history_window = {0, 0, 1, 1};
     float last_scale = -1, last_rotation = -999;
     float last_time = -999, last_sway = -1, last_flutter = -1, last_softness = -1, last_depth = -1;
-    bool ready = false, blending = false;
+    bool ready = false, blending = false, failure_logged = false;
     double change_time = 0;
     gs_texture_t *history[2] = {};
     gs_texrender_t *blended[2] = {};
@@ -367,8 +369,18 @@ void prepare_leaf_canopy(Compositor *f) {
     Key wanted = key(f);
     if (!c.requested || c.requested->config != wanted)
         c.requested = jobs.request(wanted);
-    if (c.requested && c.requested != c.current && c.requested->ready.load(std::memory_order_acquire)) {
-        if (auto *next = upload(c.requested->mesh)) {
+    if (c.requested && c.requested != c.current && c.requested != c.failed_job &&
+        c.requested->ready.load(std::memory_order_acquire)) {
+        if (c.requested->failed.load(std::memory_order_acquire)) {
+            if (!c.failure_logged) {
+                auto *parent = f->source ? obs_filter_get_parent(f->source) : nullptr;
+                const char *scene_name = parent ? obs_source_get_name(parent) : nullptr;
+                blog(LOG_WARNING, "[Glowbox] Scene '%s': Leaf canopy mesh generation failed, foliage light disabled until next edit",
+                     scene_name && *scene_name ? scene_name : "unknown");
+                c.failure_logged = true;
+            }
+            c.failed_job = c.requested;
+        } else if (auto *next = upload(c.requested->mesh)) {
             auto *indices =
                 gs_indexbuffer_create(GS_UNSIGNED_LONG,
                                       bmemdup(c.requested->mesh.indices.data(),
@@ -376,6 +388,14 @@ void prepare_leaf_canopy(Compositor *f) {
                                       c.requested->mesh.indices.size(), 0);
             if (!indices) {
                 gs_vertexbuffer_destroy(next);
+                c.failed_job = c.requested;
+                if (!c.failure_logged) {
+                    auto *parent = f->source ? obs_filter_get_parent(f->source) : nullptr;
+                    const char *scene_name = parent ? obs_source_get_name(parent) : nullptr;
+                    blog(LOG_WARNING, "[Glowbox] Scene '%s': Leaf canopy index buffer creation failed",
+                         scene_name && *scene_name ? scene_name : "unknown");
+                    c.failure_logged = true;
+                }
                 return;
             }
             if (c.ready) {
@@ -396,10 +416,21 @@ void prepare_leaf_canopy(Compositor *f) {
             c.mesh = next;
             c.indices = indices;
             c.current = c.requested;
+            c.failed_job.reset();
+            c.failure_logged = false;
             geometry_changed = true;
             c.last_time = -999;
             blog(LOG_DEBUG, "[Glowbox] Canopy: %u leaves, %zu vertices, %.2f ms CPU generation",
                  c.current->mesh.leaves, c.current->mesh.points.size(), c.current->mesh.ms);
+        } else {
+            c.failed_job = c.requested;
+            if (!c.failure_logged) {
+                auto *parent = f->source ? obs_filter_get_parent(f->source) : nullptr;
+                const char *scene_name = parent ? obs_source_get_name(parent) : nullptr;
+                blog(LOG_WARNING, "[Glowbox] Scene '%s': Leaf canopy vertex buffer creation failed",
+                     scene_name && *scene_name ? scene_name : "unknown");
+                c.failure_logged = true;
+            }
         }
     }
     if (!c.mesh)
@@ -416,8 +447,17 @@ void prepare_leaf_canopy(Compositor *f) {
         c.last_scale == f->lighting.canopy_scale && c.last_rotation == f->lighting.canopy_rotation)
         return;
     auto *e = f->effect;
-    if (!gs_effect_get_technique(e, "CanopyGeometry"))
+    if (!gs_effect_get_technique(e, "CanopyGeometry")) {
+        if (!c.failure_logged) {
+            auto *parent = f->source ? obs_filter_get_parent(f->source) : nullptr;
+            const char *scene_name = parent ? obs_source_get_name(parent) : nullptr;
+            blog(LOG_WARNING, "[Glowbox] Scene '%s': Leaf canopy missing CanopyGeometry shader technique, foliage light disabled",
+                 scene_name && *scene_name ? scene_name : "unknown");
+            c.failure_logged = true;
+        }
+        c.ready = false;
         return;
+    }
     static constexpr const char *mip_names[8] = {
         "canopy_mip0", "canopy_mip1", "canopy_mip2", "canopy_mip3",
         "canopy_mip4", "canopy_mip5", "canopy_mip6", "canopy_mip7",
@@ -453,6 +493,8 @@ void prepare_leaf_canopy(Compositor *f) {
     auto begin = [&](gs_texrender_t *&target, unsigned size) {
         if (!target)
             target = gs_texrender_create(GS_RGBA, GS_ZS_NONE);
+        if (!target)
+            return false;
         gs_texrender_reset(target);
         if (!gs_texrender_begin(target, size, size))
             return false;
@@ -528,7 +570,16 @@ void prepare_leaf_canopy(Compositor *f) {
     gs_blend_state_pop();
     gs_enable_framebuffer_srgb(srgb);
     c.ready = ok;
-    if (ok) {
+    if (!ok) {
+        if (!c.failure_logged) {
+            auto *parent = f->source ? obs_filter_get_parent(f->source) : nullptr;
+            const char *scene_name = parent ? obs_source_get_name(parent) : nullptr;
+            blog(LOG_WARNING, "[Glowbox] Scene '%s': Leaf canopy GPU render pass failed, foliage light disabled until next frame",
+                 scene_name && *scene_name ? scene_name : "unknown");
+            c.failure_logged = true;
+        }
+    } else {
+        c.failure_logged = false;
         c.last_time = time;
         c.last_sway = f->lighting.leaf_sway;
         c.last_flutter = f->lighting.leaf_shimmer;

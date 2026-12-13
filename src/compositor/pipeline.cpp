@@ -4,6 +4,57 @@
 #include "compositor/native_renderer.hpp"
 
 namespace glowbox {
+void log_mask_capture_failure(Compositor *f, const char *pass_name) {
+    if (!f)
+        return;
+    auto *parent = f->source ? obs_filter_get_parent(f->source) : nullptr;
+    const char *scene_name = parent ? obs_source_get_name(parent) : nullptr;
+    std::string detail;
+    std::string signature = pass_name ? pass_name : "layer";
+    for (const auto &item : f->items) {
+        if (!item.view || !item.view->mask_capture_failed)
+            continue;
+        const char *source_name = item.view->original ? obs_source_get_name(item.view->original) : nullptr;
+        const char *stage = item.view->failed_capture_stage ? item.view->failed_capture_stage : "capture";
+        signature += "|" + std::string(source_name && *source_name ? source_name : "unknown") + ":" +
+                     std::to_string(item.view->failed_capture_width) + "x" +
+                     std::to_string(item.view->failed_capture_height) + ":" + stage;
+        if (detail.empty()) {
+            detail = std::string(pass_name ? pass_name : "Layer") + " capture failed for '" +
+                     (source_name && *source_name ? source_name : "source") + "' (" +
+                     std::to_string(item.view->failed_capture_width) + "x" +
+                     std::to_string(item.view->failed_capture_height) + ").";
+        }
+    }
+    if (detail.empty())
+        detail = std::string(pass_name ? pass_name : "Layer") + " mask capture failed.";
+    set_runtime_status(f, detail);
+    if (f->mask_failure_logged && f->mask_failure_signature == signature)
+        return;
+    f->mask_failure_signature = signature;
+    f->mask_failure_logged = true;
+    bool logged_item = false;
+    for (const auto &item : f->items) {
+        if (!item.view || !item.view->mask_capture_failed)
+            continue;
+        const char *source_name = item.view->original ? obs_source_get_name(item.view->original) : nullptr;
+        const char *stage = item.view->failed_capture_stage ? item.view->failed_capture_stage : "capture";
+        blog(LOG_WARNING,
+             "[Glowbox%s] %s mask capture failed on scene '%s' for source '%s' (%u x %u at %s), showing source and retrying next frame",
+             f->native_active ? " native" : "", pass_name ? pass_name : "layer",
+             scene_name && *scene_name ? scene_name : "unknown scene",
+             source_name && *source_name ? source_name : "unknown source",
+             item.view->failed_capture_width, item.view->failed_capture_height, stage);
+        logged_item = true;
+    }
+    if (!logged_item) {
+        blog(LOG_WARNING,
+             "[Glowbox%s] %s mask capture failed on scene '%s', showing source and retrying next frame",
+             f->native_active ? " native" : "", pass_name ? pass_name : "layer",
+             scene_name && *scene_name ? scene_name : "unknown scene");
+    }
+}
+
 static bool render_subject_mask(Compositor *f, gs_texture_t *original) {
     if (!f->layered) {
         gs_texrender_destroy(f->subject_mask);
@@ -24,14 +75,9 @@ static bool render_subject_mask(Compositor *f, gs_texture_t *original) {
         gs_texrender_end(f->subject_mask);
         if (std::any_of(f->items.begin(), f->items.end(),
                         [](const MirrorItem &item) { return item.view->mask_capture_failed; })) {
-            if (!f->mask_failure_logged)
-                blog(LOG_WARNING,
-                     "[Glowbox%s] subject mask capture failed; showing source and retrying next frame",
-                     f->native_active ? " native" : "");
-            f->mask_failure_logged = true;
+            log_mask_capture_failure(f, "Subject");
             return false;
         }
-        f->mask_failure_logged = false;
     }
     f->subject_texture = f->layered ? gs_texrender_get_texture(f->subject_mask) : original;
     if (f->has_exclusions && (f->has_screen_overrides || std::any_of(f->items.begin(), f->items.end(),

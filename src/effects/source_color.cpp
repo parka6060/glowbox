@@ -60,6 +60,7 @@ bool copy_source_color(Compositor *from, Compositor *to) {
         return false;
     // History alpha stores signal strength, copy it without blending.
     gs_blend_state_push();
+    gs_blend_op(GS_BLEND_OP_ADD);
     gs_blend_function(GS_BLEND_ONE, GS_BLEND_ZERO);
     const bool previous_srgb = gs_framebuffer_srgb_enabled();
     gs_enable_framebuffer_srgb(false);

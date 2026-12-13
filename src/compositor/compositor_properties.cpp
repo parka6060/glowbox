@@ -1,27 +1,78 @@
 #include "bounded_setting.hpp"
 #include "compositor/compositor.hpp"
+#include "compositor/shader_preparation.hpp"
 #include "properties_ui.hpp"
 
+#include <cstring>
+
 namespace glowbox {
-static const char *subject_unavailable(obs_source_t *filter) {
+struct CompositorProperties {
+    Compositor *compositor = nullptr;
+    obs_source_t *source = nullptr;
+};
+
+static CompositorProperties *properties_state(obs_properties_t *p) {
+    return p ? static_cast<CompositorProperties *>(obs_properties_get_param(p)) : nullptr;
+}
+
+static Compositor *properties_compositor(obs_properties_t *p) {
+    auto *state = properties_state(p);
+    return state ? state->compositor : nullptr;
+}
+
+static obs_source_t *properties_source(obs_properties_t *p) {
+    auto *state = properties_state(p);
+    return state ? state->source : nullptr;
+}
+
+static std::string escape_ui_text(const std::string &text) {
+    std::string out;
+    out.reserve(text.size());
+    for (char c : text) {
+        if (c == '&')
+            out += "&amp;";
+        else if (c == '<')
+            out += "&lt;";
+        else if (c == '>')
+            out += "&gt;";
+        else if (c == '\r' || c == '\n')
+            out.push_back(' ');
+        else
+            out.push_back(c);
+    }
+    return out;
+}
+
+static std::string subject_unavailable(obs_source_t *filter) {
     auto *parent = filter ? obs_filter_get_parent(filter) : nullptr;
     auto *scene = parent ? obs_scene_from_source(parent) : nullptr;
     if (!scene)
         return "Add Glowbox to a scene to choose Subject items.";
-    if (effective_filter_target(filter) != parent)
+    if (effective_filter_target(filter) != parent) {
+        std::vector<std::string> blockers = preceding_video_filter_names(parent, filter);
+        if (!blockers.empty()) {
+            std::string joined;
+            for (size_t i = 0; i < blockers.size(); ++i) {
+                if (i)
+                    joined += ", ";
+                joined += blockers[i];
+            }
+            return "Move Glowbox above active filters (" + escape_ui_text(joined) + ") to use Subject controls.";
+        }
         return "Move Glowbox above active filters to use Subject controls.";
+    }
+    const gs_color_space preferred[] = {GS_CS_SRGB};
+    if (obs_source_get_color_space(parent, 1, preferred) != GS_CS_SRGB)
+        return "Glowbox currently supports SDR scenes only.";
     obs_video_info video = {};
     if (obs_get_video_info(&video) && (obs_source_get_base_width(parent) != video.base_width ||
                                        obs_source_get_base_height(parent) != video.base_height))
         return "Subject effects need a scene matching the OBS canvas size.";
-    const gs_color_space preferred[] = {GS_CS_SRGB};
-    if (obs_source_get_color_space(parent, 1, preferred) != GS_CS_SRGB)
-        return "Glowbox currently supports SDR scenes only.";
-    return nullptr;
+    return {};
 }
 static bool scene_light_available(obs_properties_t *p) {
 
-    auto *filter=static_cast<obs_source_t *>(obs_properties_get_param(p));
+    auto *filter = properties_source(p);
     return filter && scene_light_present(obs_scene_from_source(obs_filter_get_parent(filter)));
 }
 static bool rim_direction_changed(obs_properties_t *p, obs_property_t *, obs_data_t *s) {
@@ -123,23 +174,60 @@ static bool update_subject_summary(obs_properties_t *p, obs_property_t *, obs_da
                                     (count > 2 ? " and " + std::to_string(count - 2) + " more" : "")
                               : "No subject selected. All items are background.";
     obs_property_set_description(obs_properties_get(items, "subject_summary"), label.c_str());
-    const char *reason = subject_unavailable(static_cast<obs_source_t *>(obs_properties_get_param(items)));
+    auto *filter = properties_source(p);
+    auto *parent = filter ? obs_filter_get_parent(filter) : nullptr;
+    auto *scene = parent ? obs_scene_from_source(parent) : nullptr;
+    const std::string structural_reason = subject_unavailable(filter);
+    auto *f = properties_compositor(p);
+    std::string runtime_status = f ? escape_ui_text(snapshot_runtime_status(f)) : std::string();
+    const gs_color_space preferred[] = {GS_CS_SRGB};
+    const bool shader_failed = !f || f->support_failed ||
+        (!f->effect && !f->support_pending && shader_preparation_state() == ShaderPreparation::Failed) ||
+        f->native_init_failure_logged;
+    const bool scene_excluded = parent && source_protection(parent) != SourceProtection::None;
+    const bool hdr_scene = parent && obs_source_get_color_space(parent, 1, preferred) != GS_CS_SRGB;
+    const bool prior_filter = parent && effective_filter_target(filter) != parent;
+    std::string status_text;
+    if (shader_failed)
+        status_text = !runtime_status.empty() ? runtime_status
+            : "Glowbox Compositor shader failed to load. Check the OBS log for details.";
+    else if (scene_excluded)
+        status_text = "This scene is excluded from Glowbox via Source Controls.";
+    else if (hdr_scene)
+        status_text = "Glowbox currently supports SDR scenes only.";
+    else if (prior_filter)
+        status_text = (!runtime_status.empty() && runtime_status.find("Move Glowbox above active filters") != std::string::npos)
+            ? runtime_status : structural_reason;
+    else if (scene && !structural_reason.empty())
+        status_text = structural_reason;
+    else if (!runtime_status.empty())
+        status_text = runtime_status;
+    else
+        status_text = structural_reason;
+    const bool blocked = !structural_reason.empty() || shader_failed || scene_excluded;
     auto *camera = obs_properties_get(p, "camera");
-    if (camera) obs_property_set_enabled(camera, reason == nullptr);
+    if (camera) obs_property_set_enabled(camera, !blocked);
     auto *status = obs_properties_get(items, "layer_status");
-    obs_property_set_description(status, reason ? reason : "");
-    obs_property_set_visible(status, reason != nullptr);
-    const bool selected = count > 0 && !reason;
+    obs_property_set_description(status, status_text.empty() ? "" : status_text.c_str());
+    obs_property_set_visible(status, !status_text.empty());
+    const bool selected = count > 0 && !blocked;
     const bool background_receives = obs_data_get_bool(settings, "light_background") ||
         (obs_data_get_bool(settings, "follow_brightness") && obs_data_get_bool(settings, "exposure_background"));
-    const bool background_active = selected || (!reason && background_receives);
+    const bool background_active = selected || (!blocked && background_receives);
     obs_property_set_enabled(obs_properties_get(p, "subject_exposure"), selected);
     obs_property_set_enabled(obs_properties_get(p, "background_exposure"), background_active);
     obs_property_set_visible(obs_properties_get(p, "subject_exposure"), selected);
     obs_property_set_visible(obs_properties_get(p, "background_exposure"), background_active);
     obs_property_set_visible(obs_properties_get(p, "subject_balance"), selected || background_active);
-    const bool source_selected = *obs_data_get_string(settings, "light_source") != '\0';
+    const char *light_id = obs_data_get_string(settings, "light_source");
+    const bool source_selected = light_id && *light_id != '\0';
     const bool has_light = property_source_available(settings, "light_source");
+    obs_source_t *reactive_src = source_selected ? acquire_source_reference(light_id) : nullptr;
+    const bool reactive_usable = reactive_src && !obs_source_removed(reactive_src) &&
+        source_reference_is_safe(reactive_src, filter) &&
+        obs_source_get_color_space(reactive_src, 1, preferred) == GS_CS_SRGB;
+    const bool reactive_unsafe_or_hdr = reactive_src && !obs_source_removed(reactive_src) && !reactive_usable;
+    obs_source_release(reactive_src);
     obs_property_set_visible(obs_properties_get(p, "reactive_color"), has_light);
     obs_property_set_visible(obs_properties_get(p, "follow_brightness"), has_light);
     obs_property_set_visible(obs_properties_get(p, "reactive_smoothing"), has_light);
@@ -148,9 +236,11 @@ static bool update_subject_summary(obs_properties_t *p, obs_property_t *, obs_da
     auto *light_status = obs_properties_get(p, "light_status");
     obs_property_set_description(light_status, source_selected && !has_light
         ? "Source unavailable. Choose another source under React To."
-        : "Select subject items or enable a background option to receive light.");
-    obs_property_set_visible(light_status, (source_selected && !has_light) ||
-        (has_light && !reason && !selected && !background_receives));
+        : reactive_unsafe_or_hdr
+            ? "Selected source is recursive or HDR. Choose an SDR source."
+            : "Select subject items or enable a background option to receive light.");
+    obs_property_set_visible(light_status, (source_selected && (!has_light || reactive_unsafe_or_hdr)) ||
+        (has_light && !blocked && !selected && !background_receives));
     auto *rim_toggle = obs_properties_get(p, "rim_enabled");
     obs_property_set_enabled(rim_toggle, selected);
     effect_enabled_changed(p, rim_toggle, settings);
@@ -165,6 +255,8 @@ static bool toggle_subject_selection(obs_properties_t *p, obs_property_t *button
     auto *group = obs_properties_get(p, "subjects");
     auto *items = group ? obs_property_group_content(group) : p;
     bool show = !obs_property_visible(obs_properties_get(items, "subject_help"));
+    if (auto *f = properties_compositor(p))
+        f->subject_picker_open.store(show, std::memory_order_relaxed);
     for (auto *item = obs_properties_first(items); item; obs_property_next(&item)) {
         const char *key = obs_property_name(item);
         if ((obs_property_get_type(item) == OBS_PROPERTY_BOOL && strncmp(key, "subject_", 8) == 0) ||
@@ -204,7 +296,7 @@ static bool add_subject_item_property(obs_scene_t *, obs_sceneitem_t *item, void
 static bool refresh_subject_items(obs_properties_t *p, obs_property_t *, void *) {
     // The signal can destroy the active button handler synchronously.
     // Returning false prevents OBS from accessing that handler again.
-    if (auto *source = static_cast<obs_source_t *>(obs_properties_get_param(p)))
+    if (auto *source = properties_source(p))
         obs_source_update_properties(source);
     return false;
 }
@@ -220,7 +312,7 @@ static std::string escape_button_label(const char *text) {
     return escaped;
 }
 static bool add_scene_light(obs_properties_t *p, obs_property_t *button, void *) {
-    auto *filter=static_cast<obs_source_t *>(obs_properties_get_param(p));
+    auto *filter = properties_source(p);
     auto *owner=filter?obs_filter_get_parent(filter):nullptr;
     auto *scene=obs_scene_from_source(owner);
     if (!scene || scene_light_present(scene)) return false;
@@ -262,7 +354,7 @@ static bool reference_changed(obs_properties_t *properties, obs_property_t *, ob
     auto *status = obs_properties_get(properties, "reference_status");
     const char *id = obs_data_get_string(settings, "reference_source");
     auto *source = *id ? acquire_source_reference(id) : nullptr;
-    auto *filter = static_cast<obs_source_t *>(obs_properties_get_param(properties));
+    auto *filter = properties_source(properties);
     const gs_color_space preferred[] = {GS_CS_SRGB};
     const bool available = source_reference_is_safe(source, filter) && obs_source_get_width(source) &&
                            obs_source_get_height(source) &&
@@ -293,16 +385,21 @@ obs_properties_t *filter_properties(void *data) {
     const unsigned saved_rim = f ? f->rim_ui_state.load(std::memory_order_relaxed) : 7u;
     const int saved_rim_blend = int(saved_rim & 31u);
     auto *p = obs_properties_create();
-    const auto retain_source_param = [](obs_properties_t *props, obs_source_t *source) {
-        if (obs_source_t *ref = source ? obs_source_get_ref(source) : nullptr) {
-            obs_properties_set_param(props, ref, [](void *param) {
-                obs_source_release(static_cast<obs_source_t *>(param));
-            });
-        }
-    };
-    retain_source_param(p, f ? f->source : nullptr);
+    auto *state = new CompositorProperties{
+        f, (f && f->source) ? obs_source_get_ref(f->source) : nullptr};
+    obs_properties_set_param(p, state, [](void *param) {
+        auto *s = static_cast<CompositorProperties *>(param);
+        if (s->compositor &&
+            s->compositor->property_views.fetch_sub(1, std::memory_order_relaxed) == 1)
+            s->compositor->subject_picker_open.store(false, std::memory_order_relaxed);
+        obs_source_release(s->source);
+        delete s;
+    });
+    if (f) {
+        f->property_views.fetch_add(1, std::memory_order_relaxed);
+        acknowledge_runtime_status(f);
+    }
     auto *subject_properties = obs_properties_create();
-    retain_source_param(subject_properties, f ? f->source : nullptr);
     obs_properties_add_group(p, "subjects", "Scene Setup", OBS_GROUP_NORMAL, subject_properties);
     auto *parent = f ? obs_filter_get_parent(f->source) : nullptr;
     auto *scene = parent ? obs_scene_from_source(parent) : nullptr;
@@ -322,6 +419,16 @@ obs_properties_t *filter_properties(void *data) {
     obs_property_set_visible(obs_properties_get(subject_properties, "subject_help"), false);
     if (f)
         obs_property_set_visible(obs_properties_get(subject_properties, "refresh_subjects"), false);
+    if (f && f->subject_picker_open.load(std::memory_order_relaxed)) {
+        for (auto *item = obs_properties_first(subject_properties); item; obs_property_next(&item)) {
+            const char *key = obs_property_name(item);
+            if ((obs_property_get_type(item) == OBS_PROPERTY_BOOL && strncmp(key, "subject_", 8) == 0) ||
+                strcmp(key, "subject_help") == 0 || strcmp(key, "refresh_subjects") == 0)
+                obs_property_set_visible(item, true);
+        }
+        if (auto *edit = obs_properties_get(subject_properties, "edit_subject"))
+            obs_property_set_description(edit, "Done");
+    }
     auto *depth = obs_properties_add_float_slider(subject_properties, "subject_depth", "Subject Separation", 0, 1, .01);
     obs_property_set_long_description(depth,
         "0 places the Subject at the background. 1 brings it toward the camera for particles, lighting and shadows. Its framing stays the same.");
@@ -365,7 +472,7 @@ obs_properties_t *filter_properties(void *data) {
     obs_property_set_long_description(reference,
         "Matches the Subject to the background behind it or to another SDR source. Source Controls can override the amount.");
     auto *reference_status = obs_properties_add_text(matching, "reference_status",
-        "Reference unavailable or recursive; using Scene Background.", OBS_TEXT_INFO);
+        "Reference unavailable or recursive, using Scene Background.", OBS_TEXT_INFO);
     obs_property_set_visible(reference_status, false);
     obs_properties_add_float_slider(matching, "auto_blend", "Match Amount", 0, 1, .01);
     auto *balance = obs_properties_create();
@@ -501,6 +608,10 @@ obs_properties_t *filter_properties(void *data) {
         reference_changed(p, nullptr, settings);
         effect_enabled_changed(p, rim_toggle, settings);
         obs_data_release(settings);
+    } else {
+        auto *status = obs_properties_get(subject_properties, "layer_status");
+        obs_property_set_description(status, "Glowbox Compositor shader failed to load. Check the OBS log for details.");
+        obs_property_set_visible(status, true);
     }
     add_glowbox_footer(p);
     return p;

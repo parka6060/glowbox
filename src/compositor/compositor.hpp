@@ -3,6 +3,7 @@
 #include "scene/scene_capture.hpp"
 #include "scene/scene_depth.hpp"
 #include "scene/lighting_geometry.hpp"
+#include "effects/atmosphere.hpp"
 #include "sources/source_policy.hpp"
 #include "sources/source_reference.hpp"
 #include <graphics/vec4.h>
@@ -35,6 +36,32 @@ enum class LayerCaptureMode : int {
 inline bool is_coverage_capture(LayerCaptureMode mode) {
     return mode == LayerCaptureMode::ProtectionCoverage || mode == LayerCaptureMode::LightingCoverage || mode == LayerCaptureMode::AtmosphereCoverage;
 }
+inline const char *blend_mode_name(obs_blending_type mode) {
+    switch (mode) {
+    case OBS_BLEND_NORMAL:
+        return "Normal";
+    case OBS_BLEND_ADDITIVE:
+        return "Additive";
+    case OBS_BLEND_SUBTRACT:
+        return "Subtract";
+    case OBS_BLEND_SCREEN:
+        return "Screen";
+    case OBS_BLEND_MULTIPLY:
+        return "Multiply";
+    case OBS_BLEND_LIGHTEN:
+        return "Lighten";
+    case OBS_BLEND_DARKEN:
+        return "Darken";
+    default:
+        return "Unknown";
+    }
+}
+struct CompositionIssue {
+    int64_t item_id = 0;
+    int blend_mode = 0;
+    std::string item_name;
+    std::string detail;
+};
 struct LayerView {
     obs_source_t *original = nullptr;
     obs_source_t *transition = nullptr; // Owns a reference to the transition, OBS controls playback.
@@ -46,12 +73,18 @@ struct LayerView {
     gs_texrender_t *capture = nullptr;
     gs_effect_t *effect = nullptr;
     gs_texture_t *color_sample_texture = nullptr;
-    float color_match_amount = 0, offset_x = 0, offset_y = 0;
+    float color_match_amount = 0, offset_x = 0, offset_y = 0, capture_opacity = 1.f;
     bool skip = false, rendering = false, mask = false, is_treated_subject = false;
     bool is_subject_plane = false;
+    bool passive_blend = false;
     bool mask_capture_failed = false;
-    bool rim_replay_matrix_valid = false;
-    matrix4 rim_replay_matrix = {};
+    uint32_t failed_capture_width = 0, failed_capture_height = 0;
+    const char *failed_capture_stage = nullptr;
+    struct RimReplayPlacement {
+        matrix4 matrix = {};
+        uint32_t width = 0, height = 0;
+    };
+    std::vector<RimReplayPlacement> rim_replay_placements;
     SourceProtection protection = SourceProtection::None;
     SourcePolicy treatment;
     Compositor *owner = nullptr;
@@ -61,6 +94,15 @@ struct LayerView {
     uint32_t capture_width = 0, capture_height = 0;
     float capture_offset_x = 0, capture_offset_y = 0;
     bool capture_reference_context = false;
+    uint32_t capture_axis_limit = 8192u;
+    uint32_t capture_clamp_logged_limit = 0;
+    bool clamped_capture = false;
+    obs_sceneitem_crop raw_crop = {};
+    uint32_t raw_width = 0, raw_height = 0;
+    uint32_t clamped_width = 0, clamped_height = 0;
+    obs_blending_type blend_mode = OBS_BLEND_NORMAL;
+    bool has_policy_override = false;
+    SourcePolicy policy_override{};
 };
 struct MirrorItem {
     int64_t id;
@@ -71,6 +113,7 @@ struct MirrorItem {
     obs_sceneitem_t *mask_item;
     obs_sceneitem_t *protected_item = nullptr, *protection_mask_item = nullptr;
     obs_sceneitem_t *lighting_mask_item = nullptr;
+    obs_sceneitem_t *post_protected_item = nullptr;
     obs_transform_info transform = {};
     obs_sceneitem_crop crop = {};
     vec2 view_translation = {};
@@ -144,11 +187,17 @@ struct Compositor {
     LeafCanopy *leaf_canopy = nullptr;
     Atmosphere *atmosphere = nullptr;
     const AtmosphereMorphOverride *atmosphere_morph = nullptr;
+    std::vector<DetachedAtmosphereEmitter> *detached_emitters = nullptr;
+    uint64_t move_frame_seq = 0;
+    std::unordered_map<obs_source_t *, SourcePolicy> move_policy_overrides;
+    std::unordered_map<std::string, PendingAtmosphereHandoff> pending_atmosphere_handoffs;
 
     uint64_t renderer_retry_after_ns = 0; // Render-thread retry backoff after failed initialization.
     // Saved rim choice and legacy contrast visibility, read by the properties UI.
     std::atomic<unsigned> rim_ui_state{7};
     bool native_requested = false, native_active = false;
+    bool capturing_rim_boundary = false;
+    uint32_t rim_boundary_pad_x = 0, rim_boundary_pad_y = 0;
     bool support_pending = false;
     bool support_failed = false;
     gs_texrender_t *rim_boundary_mask = nullptr;
@@ -165,11 +214,30 @@ struct Compositor {
     obs_scene_t *mirror = nullptr, *background_mirror = nullptr, *mask_mirror = nullptr;
     obs_scene_t *protected_mirror = nullptr, *protection_mask_mirror = nullptr;
     obs_scene_t *lighting_mask_mirror = nullptr;
-    bool has_exclusions = false, has_spill = false, exclusion_failure_logged = false;
+    obs_scene_t *post_protected_mirror = nullptr;
+    bool has_exclusions = false, has_spill = false;
+    bool has_post_protected = false, has_blended_items = false;
     bool additive_background = false;
     const char *composition_failure = nullptr;
     int64_t composition_failure_item_id = 0;
     int composition_failure_blend_mode = 0;
+    std::vector<CompositionIssue> composition_issues;
+    std::string composition_failure_signature;
+    std::string pipeline_failure_stage;
+    std::string final_capture_failure_stage;
+    bool hdr_failure_logged = false, scene_excluded_logged = false;
+    bool native_init_failure_logged = false;
+    std::string group_child_controls_signature;
+    std::string reactive_failure_signature;
+    std::string reference_failure_signature;
+    std::string runtime_status;
+    std::string published_runtime_status;
+    std::atomic<unsigned> property_views{0};
+    std::atomic<bool> subject_picker_open{false};
+    std::atomic<bool> runtime_status_dirty{false};
+    std::atomic<uint64_t> last_settings_edit_ns{0};
+    unsigned runtime_status_pending_ticks = 0;
+    uint64_t last_ui_refresh_ns = 0;
     gs_texrender_t *protected_color = nullptr, *protection_mask = nullptr;
     gs_texrender_t *exclusion_input = nullptr, *exclusion_emission = nullptr;
     gs_texrender_t *final_capture = nullptr, *final_scratch = nullptr;
@@ -194,6 +262,7 @@ struct Compositor {
     bool layered = false, rendering_layers = false, wants_layers = false;
     std::atomic<bool> authored_wants_layers{false};
     bool scene_capture_discovering = false;
+    std::string mask_failure_signature;
     bool mask_failure_logged = false, sample_failure_logged = false;
     obs_source_t *source = nullptr;
     gs_effect_t *effect = nullptr;
@@ -272,6 +341,9 @@ struct Compositor {
     X(bounded_brighten) \
     X(bounded_color_background) \
     X(bounded_exposure_background) \
+    X(bounded_split_overrides) \
+    X(spotlight_has_blended) \
+    X(exclusion_has_blended) \
     X(reactive_controls) \
     X(rim_source_color) \
     X(rim_source_saturation) \
@@ -367,10 +439,14 @@ struct Compositor {
     gs_texrender_t *shadow_field[2] = {};
     bool shadow_field_ready = false;
 
-    bool rays_ready = false, light_conflict_logged = false;
+    bool rays_ready = false;
+    int light_conflict_state = 0;
     gs_texrender_t *rays_field = nullptr;
     bool bounded_reactive = false;  // Use the bounded SDR response for reactive lighting.
     uint64_t composition_epoch = 0; // One immutable raw-source snapshot per composition attempt.
+    LightingValues last_rendered_lighting{};
+    SceneView last_rendered_view{};
+    bool has_rendered_this_tick = false;
 };
 
 inline obs_data_t *retain_layer_settings(const Compositor *f) {
@@ -387,6 +463,30 @@ inline std::string snapshot_reactive_source_id(const Compositor *f) {
     std::lock_guard<std::mutex> lock(f->settings_mutex);
     return f->reactive_source_id;
 }
+inline std::string snapshot_runtime_status(const Compositor *f) {
+    if (!f)
+        return {};
+    std::lock_guard<std::mutex> lock(f->settings_mutex);
+    return f->runtime_status;
+}
+inline void set_runtime_status(Compositor *f, const std::string &status) {
+    if (!f)
+        return;
+    std::lock_guard<std::mutex> lock(f->settings_mutex);
+    if (f->runtime_status == status)
+        return;
+    f->runtime_status = status;
+    f->runtime_status_dirty.store(f->runtime_status != f->published_runtime_status,
+                                  std::memory_order_release);
+}
+inline void acknowledge_runtime_status(Compositor *f) {
+    if (!f)
+        return;
+    std::lock_guard<std::mutex> lock(f->settings_mutex);
+    f->published_runtime_status = f->runtime_status;
+    f->runtime_status_dirty.store(false, std::memory_order_release);
+}
+void log_mask_capture_failure(Compositor *filter, const char *pass_name);
 
 // Parallel-plane spotlight geometry: one scale for the footprint and shadow.
 inline float spotlight_plane_scale(const Compositor *f) {
@@ -450,7 +550,8 @@ void prepare_subject_settings(Compositor *f, obs_scene_t *scene);
 void clear_mirror(Compositor *filter);
 // Borrowed from the scene item while its Show or Hide transition is playing.
 obs_source_t *playing_item_transition(obs_sceneitem_t *item);
-bool sync_mirror(Compositor *filter, obs_scene_t *scene);
+bool sync_mirror(Compositor *filter, obs_scene_t *scene,
+                 const SceneFeatures *features = nullptr, bool dust_active = false);
 void configure_layers(Compositor *filter, bool background_only);
 void draw_compositor_scene(Compositor *filter, obs_scene_t *scene);
 void draw_mask_scene(Compositor *filter, obs_scene_t *scene, LayerCaptureMode mode);

@@ -47,6 +47,7 @@ static void bind_exclusions(Compositor *f) {
                           gs_texrender_get_texture(f->protected_color));
     gs_effect_set_texture(p->protection_mask,
                           gs_texrender_get_texture(f->protection_mask));
+    gs_effect_set_bool(p->exclusion_has_blended, f->has_blended_items);
 }
 static bool capture_protection(Compositor *f, gs_texrender_t *target, obs_scene_t *scene,
                                LayerCaptureMode mode) {
@@ -59,8 +60,15 @@ static bool capture_protection(Compositor *f, gs_texrender_t *target, obs_scene_
     gs_ortho(0, (float)f->width, 0, (float)f->height, -100, 100);
     draw_mask_scene(f, scene, mode);
     gs_texrender_end(target);
-    return std::none_of(f->items.begin(), f->items.end(),
-                        [](const MirrorItem &item) { return item.view->mask_capture_failed; });
+    if (std::any_of(f->items.begin(), f->items.end(),
+                    [](const MirrorItem &item) { return item.view->mask_capture_failed; })) {
+        const char *pass_name = mode == LayerCaptureMode::LightingCoverage ? "Spotlight"
+                              : mode == LayerCaptureMode::ProtectedColor   ? "Protected color"
+                                                                           : "Source coverage";
+        log_mask_capture_failure(f, pass_name);
+        return false;
+    }
+    return true;
 }
 bool prepare_source_spotlight_mask(Compositor *f) {
     if (!f->has_spotlight_overrides) {

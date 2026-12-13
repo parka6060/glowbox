@@ -85,6 +85,8 @@ namespace glowbox {
     X(particle_light_range) \
     X(particle_light_group_clip) \
     X(particle_receiver_plane) \
+    X(particle_receiver_is_subject) \
+    X(particle_behind_subject_weight) \
     X(spotlight_has_subject) \
     X(spotlight_mask) \
     X(particle_has_lighting) \
@@ -157,6 +159,7 @@ struct ParticleSource {
     obs_hotkey_id burst_hotkey = OBS_INVALID_HOTKEY_ID;
     bool showing = false;
     CustomImageLoader images;
+    std::string image_warning_signature;
 };
 
 struct ParticlePlacement {
@@ -311,6 +314,8 @@ struct Atmosphere {
     bool participation_ready = false, screen_excluded_ready = false;
     bool has_lighting = false, has_body = false, has_emission = false, has_protected = false;
     bool ready = false, failed = false;
+    bool screen_emission_failed = false, protected_failed = false;
+    bool subject_map_failure_logged = false;
 };
 
 namespace atmosphere_detail {
@@ -376,31 +381,14 @@ inline bool item_is_visible_or_hiding(obs_sceneitem_t *item) {
     return hide && transition_opacity(hide) > 0;
 }
 
-inline SourcePolicy particle_source_policy(obs_source_t *source, const SourcePolicy &parent = {}) {
-    if (source_protection(parent) != SourceProtection::None) {
-        auto policy = parent;
-        // Protection changes scene treatment, never the emitter's existence or its authored Cast Light.
-        policy.produce_effects = policy.receive_effects = policy.receive_spotlight = policy.receive_rays = 0;
-        policy.match_override = policy.color_match;
-        policy.reactive_override = policy.reactive;
-        return policy;
+inline SourcePolicy particle_source_policy(obs_source_t *source, const SourcePolicy &parent = {},
+                                           const PolicyOverrides *overrides = nullptr) {
+    if (overrides) {
+        auto it = overrides->find(source);
+        if (it != overrides->end())
+            return compose_atmosphere_policy(it->second, parent);
     }
-    auto policy = source_policy(source);
-    if (source_protection(policy) != SourceProtection::None) {
-        policy.produce_effects = policy.receive_effects = policy.receive_spotlight = policy.receive_rays = 0;
-        policy.match_override = policy.color_match;
-        policy.reactive_override = policy.reactive;
-        return policy;
-    }
-    policy.produce_effects = std::min(policy.produce_effects, parent.produce_effects);
-    policy.receive_effects = std::min(policy.receive_effects, parent.receive_effects);
-    policy.receive_spotlight = std::min(policy.receive_spotlight, parent.receive_spotlight);
-    policy.receive_rays = std::min(policy.receive_rays, parent.receive_rays);
-    if (policy.match_override < 0)
-        policy.match_override = parent.match_override;
-    if (policy.reactive_override < 0)
-        policy.reactive_override = parent.reactive_override;
-    return policy;
+    return compose_atmosphere_policy(source_policy(source), parent);
 }
 
 inline void copy_sceneitem_visual_state(obs_sceneitem_t *dst, obs_sceneitem_t *src, bool visible) {

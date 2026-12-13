@@ -132,6 +132,7 @@ struct ParticleSettings {
     float direction = 90, drift = 0, opacity = 1;
     float near_depth = .74545455f, far_depth = .85454545f;
     int depth_placement = int(DepthPlacement::CustomRange);
+    float behind_subject_weight = 1.f;
     float softness = 1, emission = 0, body = 0, pulse = 0;
     ParticleBlend material_blend = ParticleBlend::Normal;
     float cast_light = 0, light_range = 160;

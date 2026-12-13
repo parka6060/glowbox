@@ -272,40 +272,147 @@ SourcePolicy source_policy(obs_source_t *source) {
     }
     return result;
 }
-static bool collect_scene_features(obs_scene_t *, obs_sceneitem_t *item, void *opaque) {
-    if (!obs_sceneitem_visible(item))
+bool source_has_controls(obs_source_t *source) {
+    if (!source || source_controls_instance_count.load(std::memory_order_relaxed) == 0)
+        return false;
+    bool found = false;
+    obs_source_enum_filters(source, [](obs_source_t *, obs_source_t *filter, void *data) {
+        if (obs_source_enabled(filter) &&
+            strcmp(obs_source_get_unversioned_id(filter), source_controls_id) == 0)
+            *static_cast<bool *>(data) = true;
+    }, &found);
+    return found;
+}
+static bool is_atmosphere_source(obs_source_t *source) {
+    return source && strcmp(obs_source_get_unversioned_id(source), "glowbox_atmosphere") == 0;
+}
+static bool group_has_atmosphere(obs_source_t *source) {
+    if (is_atmosphere_source(source))
         return true;
-    auto &f = *static_cast<SceneFeatures *>(opaque);
-    obs_source_t *source = obs_sceneitem_get_source(item);
-    const auto p = source_policy(source);
-    f.exclusions |= p.receive >= 0;
+    auto *group = obs_group_from_source(source);
+    if (!group)
+        return false;
+    bool found = false;
+    obs_scene_enum_items(group, [](obs_scene_t *, obs_sceneitem_t *child, void *data) {
+        if (sceneitem_visible_or_hiding(child) && group_has_atmosphere(obs_sceneitem_get_source(child)))
+            *static_cast<bool *>(data) = true;
+        return !*static_cast<bool *>(data);
+    }, &found);
+    return found;
+}
+static void apply_policy_features(SceneFeatures &f, const SourcePolicy &p, bool allow_exclusions) {
+    if (allow_exclusions)
+        f.exclusions |= p.receive >= 0;
     f.screen |= p.produce_effects != 1 || p.receive_effects != 1;
     f.reactive |= p.reactive > 0 || p.reactive_override > 0;
     f.reactive_overrides |= p.reactive_override >= 0;
     f.light |= p.receive_spotlight != 1;
     f.rays |= p.receive_rays != 1;
     f.treatment |= has_source_treatment(p);
-    if (obs_sceneitem_is_group(item))
-        obs_scene_enum_items(obs_sceneitem_group_get_scene(item), collect_scene_features, opaque);
+}
+struct GroupFeatureContext {
+    SceneFeatures *features;
+    std::string group_name;
+    SourcePolicy parent_policy;
+    const PolicyOverrides *overrides = nullptr;
+};
+static SourcePolicy effective_policy(obs_source_t *source, const PolicyOverrides *overrides) {
+    if (overrides) {
+        auto it = overrides->find(source);
+        if (it != overrides->end())
+            return it->second;
+    }
+    return source_policy(source);
+}
+static bool collect_group_features(obs_scene_t *, obs_sceneitem_t *item, void *opaque) {
+    if (!sceneitem_visible_or_hiding(item))
+        return true;
+    auto &ctx = *static_cast<GroupFeatureContext *>(opaque);
+    obs_source_t *source = obs_sceneitem_get_source(item);
+    if (is_atmosphere_source(source)) {
+        const auto p = compose_atmosphere_policy(effective_policy(source, ctx.overrides), ctx.parent_policy);
+        apply_policy_features(*ctx.features, p, false);
+        return true;
+    }
+    if (source_has_controls(source)) {
+        const char *child_name = obs_source_get_name(source);
+        ctx.features->group_child_controls.emplace_back(
+            ctx.group_name, child_name && *child_name ? child_name : "unknown");
+    }
+    if (obs_sceneitem_is_group(item)) {
+        const char *nested_name = obs_source_get_name(source);
+        GroupFeatureContext nested{
+            ctx.features,
+            nested_name && *nested_name ? nested_name : ctx.group_name,
+            compose_atmosphere_policy(effective_policy(source, ctx.overrides), ctx.parent_policy),
+            ctx.overrides,
+        };
+        obs_scene_enum_items(obs_sceneitem_group_get_scene(item), collect_group_features, &nested);
+    }
+    return true;
+}
+struct SceneFeatureContext {
+    SceneFeatures *features;
+    const PolicyOverrides *overrides = nullptr;
+};
+static bool collect_scene_features(obs_scene_t *, obs_sceneitem_t *item, void *opaque) {
+    if (!sceneitem_visible_or_hiding(item))
+        return true;
+    auto &ctx = *static_cast<SceneFeatureContext *>(opaque);
+    obs_source_t *source = obs_sceneitem_get_source(item);
+    const auto p = effective_policy(source, ctx.overrides);
+    apply_policy_features(*ctx.features, p, !is_atmosphere_source(source));
+    if (obs_sceneitem_is_group(item)) {
+        const char *group_name = obs_source_get_name(source);
+        GroupFeatureContext nested{ctx.features, group_name && *group_name ? group_name : "Group", p, ctx.overrides};
+        obs_scene_enum_items(obs_sceneitem_group_get_scene(item), collect_group_features, &nested);
+    }
     return true;
 }
 // One traversal per composition. Keep this snapshot local to a render so
 // property edits and shared-source changes never wait for a cache invalidation.
-SceneFeatures scene_features(obs_scene_t *scene) {
+SceneFeatures scene_features(obs_scene_t *scene, const PolicyOverrides *overrides) {
     SceneFeatures result;
-    if (scene && source_controls_instance_count.load(std::memory_order_relaxed))
-        obs_scene_enum_items(scene, collect_scene_features, &result);
+    if (scene && (source_controls_instance_count.load(std::memory_order_relaxed) || (overrides && !overrides->empty()))) {
+        SceneFeatureContext ctx{&result, overrides};
+        obs_scene_enum_items(scene, collect_scene_features, &ctx);
+    }
     return result;
 }
+struct GroupQueryContext {
+    bool found = false;
+    SourcePolicy parent_policy;
+    bool reactive_only = false;
+};
+static bool find_grouped_atmosphere_query(obs_scene_t *, obs_sceneitem_t *item, void *data) {
+    if (!sceneitem_visible_or_hiding(item))
+        return true;
+    auto &ctx = *static_cast<GroupQueryContext *>(data);
+    obs_source_t *source = obs_sceneitem_get_source(item);
+    if (is_atmosphere_source(source)) {
+        const auto p = compose_atmosphere_policy(source_policy(source), ctx.parent_policy);
+        if (ctx.reactive_only ? (p.reactive > 0 || p.reactive_override > 0) : has_source_treatment(p))
+            ctx.found = true;
+    } else if (!ctx.found && obs_sceneitem_is_group(item) && group_has_atmosphere(source)) {
+        GroupQueryContext nested{false, compose_atmosphere_policy(source_policy(source), ctx.parent_policy),
+                                 ctx.reactive_only};
+        obs_scene_enum_items(obs_sceneitem_group_get_scene(item), find_grouped_atmosphere_query, &nested);
+        ctx.found |= nested.found;
+    }
+    return !ctx.found;
+}
 static bool find_source_treatment(obs_scene_t *, obs_sceneitem_t *item, void *data) {
-    if (!obs_sceneitem_visible(item))
+    if (!sceneitem_visible_or_hiding(item))
         return true;
     obs_source_t *source = obs_sceneitem_get_source(item);
     const auto p = source_policy(source);
     if (has_source_treatment(p))
         *static_cast<bool *>(data) = true;
-    if (!*static_cast<bool *>(data) && obs_sceneitem_is_group(item))
-        obs_scene_enum_items(obs_sceneitem_group_get_scene(item), find_source_treatment, data);
+    if (!*static_cast<bool *>(data) && obs_sceneitem_is_group(item) && group_has_atmosphere(source)) {
+        GroupQueryContext nested{false, p, false};
+        obs_scene_enum_items(obs_sceneitem_group_get_scene(item), find_grouped_atmosphere_query, &nested);
+        *static_cast<bool *>(data) = nested.found;
+    }
     return true;
 }
 bool scene_has_source_treatment(obs_scene_t *scene) {
@@ -315,14 +422,17 @@ bool scene_has_source_treatment(obs_scene_t *scene) {
     return found;
 }
 static bool find_source_reactive(obs_scene_t *, obs_sceneitem_t *item, void *data) {
-    if (!obs_sceneitem_visible(item))
+    if (!sceneitem_visible_or_hiding(item))
         return true;
     obs_source_t *source = obs_sceneitem_get_source(item);
     const auto policy = source_policy(source);
     if (policy.reactive > 0 || policy.reactive_override > 0)
         *static_cast<bool *>(data) = true;
-    if (!*static_cast<bool *>(data) && obs_sceneitem_is_group(item))
-        obs_scene_enum_items(obs_sceneitem_group_get_scene(item), find_source_reactive, data);
+    if (!*static_cast<bool *>(data) && obs_sceneitem_is_group(item) && group_has_atmosphere(source)) {
+        GroupQueryContext nested{false, policy, true};
+        obs_scene_enum_items(obs_sceneitem_group_get_scene(item), find_grouped_atmosphere_query, &nested);
+        *static_cast<bool *>(data) = nested.found;
+    }
     return true;
 }
 bool scene_has_source_reactive(obs_scene_t *scene) {
@@ -330,6 +440,41 @@ bool scene_has_source_reactive(obs_scene_t *scene) {
     if (scene && source_controls_instance_count.load(std::memory_order_relaxed))
         obs_scene_enum_items(scene, find_source_reactive, &found);
     return found;
+}
+static bool is_metadata_light_impl(obs_source_t *source, unsigned depth) {
+    if (!source || obs_source_removed(source) || depth >= 16)
+        return false;
+    const char *id = obs_source_get_unversioned_id(source);
+    if (id && !strcmp(id, "glowbox_light_source"))
+        return true;
+    auto *group = obs_group_from_source(source);
+    if (!group)
+        return false;
+    struct GroupLightSearch {
+        unsigned depth;
+        bool has_light = false;
+        bool has_non_light_video = false;
+    } search{depth + 1};
+    obs_scene_enum_items(
+        group,
+        [](obs_scene_t *, obs_sceneitem_t *item, void *data) {
+            if (!sceneitem_visible_or_hiding(item))
+                return true;
+            auto &s = *static_cast<GroupLightSearch *>(data);
+            auto *child = obs_sceneitem_get_source(item);
+            if (!child || !(obs_source_get_output_flags(child) & OBS_SOURCE_VIDEO))
+                return true;
+            if (is_metadata_light_impl(child, s.depth))
+                s.has_light = true;
+            else
+                s.has_non_light_video = true;
+            return !s.has_non_light_video;
+        },
+        &search);
+    return search.has_light && !search.has_non_light_video;
+}
+bool source_is_metadata_light(obs_source_t *source) {
+    return is_metadata_light_impl(source, 0);
 }
 SourceProtection source_protection(obs_source_t *source) {
     return source_protection(source_policy(source));

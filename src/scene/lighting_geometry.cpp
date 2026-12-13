@@ -27,15 +27,17 @@ struct LightSearch {
 };
 bool find_light_item(obs_scene_t *,obs_sceneitem_t *item,void *data) {
     auto &search=*static_cast<LightSearch *>(data);
-    if(!obs_sceneitem_visible(item))return true;
+    if(!sceneitem_visible_or_hiding(item))return true;
     auto *source=obs_sceneitem_get_source(item);
     matrix4 box,world;
     current_box(item,box);matrix4_mul(&world,&box,&search.transform);
     const auto &name=*search.name;
     const bool subject = search.depth ? search.parent_subject :
         (search.roles && obs_data_get_bool(search.roles,subject_setting_key(item).c_str()));
-    if(name==obs_source_get_name(source) ||
-       (name.compare(0,5,"uuid:")==0 && name.compare(5,std::string::npos,obs_source_get_uuid(source))==0)) {
+    const char *src_name = source ? obs_source_get_name(source) : nullptr;
+    const char *src_uuid = source ? obs_source_get_uuid(source) : nullptr;
+    if((src_name && name == src_name) ||
+       (src_uuid && name.compare(0,5,"uuid:")==0 && name.compare(5,std::string::npos,src_uuid)==0)) {
         vec3 centre;vec3_set(&centre,.5f,.5f,0);vec3_transform(&centre,&centre,&world);
         search.centre={centre.x,centre.y};search.subject_weight=subject?1.f:0.f;
         search.placement.subject_plane_weight=search.subject_weight;++search.matches;
@@ -65,7 +67,7 @@ struct SubjectBounds {
 };
 bool subject_bounds(obs_scene_t *,obs_sceneitem_t *item,void *data) {
     auto &bounds=*static_cast<SubjectBounds *>(data);
-    if(!obs_sceneitem_visible(item) || obs_sceneitem_get_source(item)==bounds.exclude ||
+    if(!sceneitem_visible_or_hiding(item) || obs_sceneitem_get_source(item)==bounds.exclude ||
        !obs_data_get_bool(bounds.roles,subject_setting_key(item).c_str()) ||
        source_protection(obs_sceneitem_get_source(item))!=SourceProtection::None)return true;
     matrix4 box;current_box(item,box);

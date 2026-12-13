@@ -190,6 +190,7 @@ void draw_shader_preparation(uint32_t width, uint32_t height, bool attachment_fa
     const bool srgb = gs_framebuffer_srgb_enabled();
     gs_enable_framebuffer_srgb(false);
     gs_blend_state_push();
+    gs_blend_op(GS_BLEND_OP_ADD);
     gs_blend_function(GS_BLEND_ONE, GS_BLEND_INVSRCALPHA);
     gs_matrix_push();
     gs_matrix_translate3f(16 * scale, 16 * scale, 0);
